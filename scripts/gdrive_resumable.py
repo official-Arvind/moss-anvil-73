@@ -247,7 +247,7 @@ class GDriveClient:
         existing_id = None
         if existing:
             if str(existing.get("size", "")) == str(total_size):
-                print(f"[gdrive] Already exists with identical size ({total_size} bytes): {filename}", flush=True)
+                print(f"[gdrive] Already exists with identical size ({total_size} bytes)", flush=True)
                 if on_progress:
                     on_progress(100.0, _fmt_bytes(total_size), _fmt_bytes(total_size), "0 B/s", "0s", "Already in Drive")
                 return existing["id"]
@@ -260,7 +260,7 @@ class GDriveClient:
         last_prog_time = 0.0
         ctx = ssl.create_default_context()
 
-        print(f"[gdrive] Starting resumable upload: {filename} ({_fmt_bytes(total_size)}, chunk={chunk_size // (1024*1024)} MiB)", flush=True)
+        print(f"[gdrive] Starting resumable upload ({_fmt_bytes(total_size)}, chunk={chunk_size // (1024*1024)} MiB)", flush=True)
 
         with open(local_path, "rb") as f:
             while offset < total_size:
@@ -307,7 +307,7 @@ class GDriveClient:
                     if status in (200, 201):
                         elapsed = max(time.time() - start_time, 0.1)
                         avg_spd = _fmt_bytes(total_size / elapsed) + "/s"
-                        print(f"[gdrive] Upload 100% COMPLETE! {filename} ({_fmt_bytes(total_size)}) avg {avg_spd}", flush=True)
+                        print(f"[gdrive] Upload 100% COMPLETE! ({_fmt_bytes(total_size)}) avg {avg_spd}", flush=True)
                         if on_progress:
                             on_progress(100.0, _fmt_bytes(total_size), _fmt_bytes(total_size), avg_spd, "0s", "")
                         try:

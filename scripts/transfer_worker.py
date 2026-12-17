@@ -18,6 +18,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import tarfile
 import zipfile
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "official-Arvind/cinema-nas-worker")
@@ -162,6 +163,84 @@ def probe_remote_filename(url: str, ua: str) -> str:
     return ""
 
 
+
+ARCHIVE_EXTS = (
+    ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz",
+    ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".gz", ".bz2", ".xz", ".iso"
+)
+
+def is_archive_file(fname: str, fpath: str = "") -> bool:
+    fl = (fname or "").lower()
+    if any(fl.endswith(ext) for ext in ARCHIVE_EXTS):
+        return True
+    if fpath and os.path.isfile(fpath):
+        try:
+            if zipfile.is_zipfile(fpath) or tarfile.is_tarfile(fpath):
+                return True
+        except Exception:
+            pass
+    return False
+
+def ensure_jcinema_folder(folder: str) -> str:
+    f = (folder or "Movies").strip().strip("/")
+    if not f:
+        return "J Cinema/Movies"
+    if f.lower() == "j cinema" or f.lower().startswith("j cinema/"):
+        return f
+    return f"J Cinema/{f}"
+
+def compute_organized_subfolder(base_folder: str, filename: str) -> str:
+    """Organize every movie into J Cinema/Movies/<Title (Year)> and every series into J Cinema/Shows/<Series>/Season XX."""
+    base = ensure_jcinema_folder(base_folder)
+    stem = os.path.splitext(filename)[0]
+    clean = re.sub(r"[._]+", " ", stem)
+    sm = re.search(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b", clean)
+    if sm:
+        season_num = int(sm.group(1))
+        show_raw = clean[:sm.start()].strip(" -–—[]()")
+        show_name = sanitize_filename(re.sub(r"\s+", " ", show_raw).strip() or "Series")
+        low_base = base.lower()
+        if any(k in low_base for k in ("anime", "cartoon", "shows", "series")):
+            root_cat = base
+        else:
+            root_cat = "J Cinema/Shows"
+        return f"{root_cat}/{show_name}/Season {season_num:02d}"
+    ym = re.search(r"\b(19\d{2}|20\d{2})\b", clean)
+    if ym:
+        title_raw = clean[:ym.start()].strip(" -–—[]()")
+        title_clean = sanitize_filename(re.sub(r"\s+", " ", title_raw).strip())
+        if title_clean:
+            return f"{base}/{title_clean} ({ym.group(1)})"
+    cut = re.split(r"(?i)\b(2160p|1080p|720p|480p|4k|web[- ]?dl|webrip|bluray|brrip|hdrip|hevc|x264|x265|10bit|hdr|ddp|hindi|english|dual)\b", clean)[0]
+    title_clean = sanitize_filename(re.sub(r"\s+", " ", cut).strip(" -–—[]()"))
+    if title_clean and len(title_clean) >= 2:
+        return f"{base}/{title_clean}"
+    return base
+
+def extract_universal_archive(fpath: str, out_dir: str) -> bool:
+    """Extract ANY archive format (.zip, .rar, .7z, .tar.*, .gz, .bz2, .xz, .iso) into out_dir."""
+    fl = fpath.lower()
+    os.makedirs(out_dir, exist_ok=True)
+    if any(fl.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")) or tarfile.is_tarfile(fpath):
+        try:
+            with tarfile.open(fpath, "r:*") as tf:
+                for member in tf.getmembers():
+                    if member.name.startswith("/") or ".." in member.name:
+                        continue
+                    tf.extract(member, out_dir)
+            return True
+        except Exception:
+            pass
+    if fl.endswith(".zip") or zipfile.is_zipfile(fpath):
+        if subprocess.run(["unzip", "-o", "-q", fpath, "-d", out_dir]).returncode == 0:
+            return True
+    if subprocess.run(["7z", "x", "-y", f"-o{out_dir}", fpath], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        return True
+    if fl.endswith(".rar") and shutil.which("unrar"):
+        if subprocess.run(["unrar", "x", "-o+", "-idq", fpath, out_dir]).returncode == 0:
+            return True
+    return False
+
 def sanitize_filename(name: str) -> str:
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name or "").strip().strip(".")
     if len(name) > 180:
@@ -225,7 +304,7 @@ def main():
     b64_payload = resolve_urls_b64(os.environ["URLS_B64"])
     raw_text = base64.b64decode(b64_payload).decode("utf-8", "ignore")
     remote = os.environ.get("TARGET_REMOTE", "Drive").strip() or "Drive"
-    folder = os.environ.get("TARGET_FOLDER", "Movies").strip().strip("/")
+    folder = ensure_jcinema_folder(os.environ.get("TARGET_FOLDER", "J Cinema/Movies"))
     extract_zips = os.environ.get("EXTRACT_ZIPS", "true").strip().lower() in ("true", "1", "yes")
     dest_dir = f"{remote}:{folder}" if folder else f"{remote}:"
 
@@ -369,9 +448,10 @@ def main():
         if extract_zips:
             for fname in list(downloaded_files):
                 fpath = os.path.join(item_dir, fname)
-                if os.path.isfile(fpath) and (fname.lower().endswith(".zip") or zipfile.is_zipfile(fpath)):
+                if not os.path.isfile(fpath):
+                    continue
+                if fname.lower().endswith(".zip") or zipfile.is_zipfile(fpath):
                     if drive_creds:
-                        # Stream-extract & upload ONE member at a time so huge 4K season ZIPs never double disk usage!
                         try:
                             client = GDriveClient(drive_creds)
                             with zipfile.ZipFile(fpath, "r") as zf:
@@ -380,8 +460,9 @@ def main():
                                 for m_idx, info in enumerate(members, 1):
                                     clean_rel = info.filename.lstrip("/").replace("..", "")
                                     fn = os.path.basename(clean_rel)
-                                    rel_dir = os.path.dirname(clean_rel)
-                                    sub_folder = folder if not rel_dir else (f"{folder}/{rel_dir}" if folder else rel_dir)
+                                    if not fn or is_archive_file(fn):
+                                        continue
+                                    sub_folder = compute_organized_subfolder(folder, fn)
                                     rep.push(force=True, filename=fn, phase="extracting", percent=0.0, speed="", eta="", message=f"Extracting [{m_idx}/{len(members)}] {fn}...")
                                     ext_tmp = os.path.join(item_dir, "_ext_one")
                                     shutil.rmtree(ext_tmp, ignore_errors=True)
@@ -401,29 +482,35 @@ def main():
                                     client.upload_file_resumable(extracted_p, sub_folder, remote_name=fn, on_progress=on_gd_prog)
                                     shutil.rmtree(ext_tmp, ignore_errors=True)
                             os.remove(fpath)
+                            print("[archive] Extracted & deleted local archive cleanly.", flush=True)
                             streamed_zip_done = True
                             ok += 1
                         except Exception as e:
-                            print(f"[FAIL] Streamed ZIP extract/upload error: {e}", flush=True)
+                            print(f"[FAIL] Streamed ZIP extract/upload error: {type(e).__name__}", flush=True)
                             fail += 1
                             rep.push(force=True, phase="failed", message=f"ZIP transfer failed: {e}")
                             streamed_zip_done = True
                     else:
-                        rep.push(force=True, filename=fname, phase="extracting", percent=100.0, speed="", eta="", message=f"Extracting {fname}...")
-                        urc = subprocess.run(["unzip", "-o", "-q", fpath, "-d", item_dir]).returncode
-                        if urc == 0:
+                        if extract_universal_archive(fpath, item_dir):
                             os.remove(fpath)
-                elif os.path.isfile(fpath) and fname.lower().endswith((".7z", ".rar")):
-                    rep.push(force=True, filename=fname, phase="extracting", percent=100.0, speed="", eta="", message=f"Extracting {fname}...")
-                    urc = subprocess.run(["7z", "x", "-y", f"-o{item_dir}", fpath]).returncode
-                    if urc == 0:
+                elif is_archive_file(fname, fpath):
+                    print("[archive] Detected compressed archive -> auto-extracting...", flush=True)
+                    rep.push(force=True, filename=fname, phase="extracting", percent=50.0, speed="", eta="", message="Extracting archive...")
+                    if extract_universal_archive(fpath, item_dir):
                         os.remove(fpath)
+                        print("[archive] Extracted & deleted local archive cleanly.", flush=True)
+                        for root_d, _, fnames in os.walk(item_dir):
+                            for nfn in list(fnames):
+                                np = os.path.join(root_d, nfn)
+                                if os.path.isfile(np) and is_archive_file(nfn, np):
+                                    if extract_universal_archive(np, root_d):
+                                        os.remove(np)
 
         if streamed_zip_done:
             shutil.rmtree(item_dir, ignore_errors=True)
             continue
 
-        # Upload to Google Drive via true resumable Drive v3 uploader (survives HTTP 429 without restarting!)
+        # Upload to Google Drive via true resumable Drive v3 uploader (organized in J Cinema/<Cat>/<Title>/)
         rep.push(
             force=True, item_index=idx, filename=fname_hint,
             phase="uploading", percent=0.0, downloaded="", total="", speed="", eta="",
@@ -436,11 +523,13 @@ def main():
                 files_to_upload = []
                 for root_d, _, fnames in os.walk(item_dir):
                     for fn in sorted(fnames):
-                        if fn.endswith(".aria2"):
+                        if fn.endswith(".aria2") or fn.startswith("."):
                             continue
                         full_p = os.path.join(root_d, fn)
-                        rel_dir = os.path.relpath(root_d, item_dir)
-                        sub_folder = folder if rel_dir == "." else (f"{folder}/{rel_dir}" if folder else rel_dir)
+                        if extract_zips and is_archive_file(fn, full_p):
+                            os.remove(full_p)
+                            continue
+                        sub_folder = compute_organized_subfolder(folder, fn)
                         files_to_upload.append((full_p, sub_folder, fn))
 
                 for full_p, sub_folder, fn in files_to_upload:

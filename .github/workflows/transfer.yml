@@ -15,7 +15,7 @@ on:
       folder:
         description: "Target Drive folder"
         required: true
-        default: "Movies"
+        default: "J Cinema/Movies"
         type: string
       extract_zips:
         description: "Download & auto-extract ZIP archives"
@@ -43,7 +43,7 @@ jobs:
       - name: Install aria2, unzip, rclone
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq aria2 unzip p7zip-full rclone
+          sudo apt-get install -y -qq aria2 unzip p7zip-full rclone tar gzip bzip2 xz-utils && (sudo apt-get install -y -qq unrar || true)
       - name: Configure rclone
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}

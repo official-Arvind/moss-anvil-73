@@ -439,22 +439,30 @@ def main():
             print(f"  [ERROR] Drive OAuth failed: {type(e).__name__}")
             continue
 
-        # Build folder scan list: configured folders + any extra non-backup folders + root videos >= 150 MB
+        # STRICT ISOLATION: ONLY scan inside the dedicated 'J Cinema' root folder so personal Drive files are NEVER touched or indexed.
         folders_to_scan = []
         root_videos = []
-        for entry in root_entries:
-            ename = entry.get("name") or ""
-            elow = ename.lower()
-            if entry.get("mimeType") == "application/vnd.google-apps.folder":
-                if elow in cfg_lower:
+        jcinema_entry = next(
+            (e for e in root_entries if e.get("mimeType") == "application/vnd.google-apps.folder" and (e.get("name") or "").strip().lower() == "j cinema"),
+            None,
+        )
+        if jcinema_entry:
+            jc_children = gdrive_list_children(access_token, jcinema_entry["id"])
+            for sub in jc_children:
+                sname = (sub.get("name") or "").strip()
+                if sub.get("mimeType") == "application/vnd.google-apps.folder":
+                    folders_to_scan.append((sname, sub["id"], True))
+                else:
+                    ext = pathlib.PurePosixPath(sname).suffix.lower()
+                    if ext in VIDEO_EXTS:
+                        root_videos.append({"ID": sub["id"], "Name": sname, "Path": f"J Cinema/{sname}", "Size": int(sub.get("size") or 0)})
+            print(f"  [J Cinema] isolated folder active ({len(folders_to_scan)} subfolder(s))")
+        else:
+            # Fallback only if J Cinema folder hasn't been created on this Drive yet (configured media folders only, never personal root)
+            for entry in root_entries:
+                ename = entry.get("name") or ""
+                if entry.get("mimeType") == "application/vnd.google-apps.folder" and ename.lower() in cfg_lower:
                     folders_to_scan.append((ename, entry["id"], True))
-                elif elow not in SKIP_ROOT_FOLDERS and not ename.startswith("."):
-                    folders_to_scan.append((ename, entry["id"], False))
-            else:
-                ext = pathlib.PurePosixPath(ename).suffix.lower()
-                sz = int(entry.get("size") or 0)
-                if ext in VIDEO_EXTS and sz >= 150 * 1024 * 1024:
-                    root_videos.append({"ID": entry["id"], "Name": ename, "Path": ename, "Size": sz})
 
         def process_files(folder_label, files, min_bytes=0):
             originals, optimized, sub_files = {}, {}, []

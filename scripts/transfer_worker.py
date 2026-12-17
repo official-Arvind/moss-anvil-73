@@ -179,6 +179,7 @@ def guess_name(url: str, custom_name: str) -> str:
 
 
 def run_streamed(cmd, on_line):
+    is_public = (REPO != "official-Arvind/cinema-nas-worker")
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -187,15 +188,42 @@ def run_streamed(cmd, on_line):
         bufsize=1,
         errors="replace",
     )
+    last_pub_log = 0.0
     for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        if not is_public:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        else:
+            # Redact raw URLs/filenames on public runner; emit only safe % progress every 10s
+            m = re.search(r"\((\d+%?)\).*?DL:([^\s\]]+)", line)
+            now = time.time()
+            if m and (now - last_pub_log) >= 10.0:
+                last_pub_log = now
+                print(f"[download] {m.group(1)} @ {m.group(2)}", flush=True)
         on_line(line)
     return proc.wait()
 
 
+def resolve_urls_b64(raw_val: str) -> str:
+    val = (raw_val or "").strip()
+    if val.startswith("job:"):
+        job_id = val[4:].strip()
+        api_base = os.environ.get("CINEMA_API_BASE", "").strip().rstrip("/")
+        sync_sec = os.environ.get("SYNC_SECRET", "").strip()
+        req = urllib.request.Request(
+            f"{api_base}/api/sync/transfer-job/{job_id}",
+            headers={"X-Sync-Secret": sync_sec, "User-Agent": "JCinema-Transfer/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+        print("[job] Retrieved private transfer payload from vault.", flush=True)
+        return str(data.get("urls_b64") or "")
+    return val
+
+
 def main():
-    raw_text = base64.b64decode(os.environ["URLS_B64"]).decode("utf-8", "ignore")
+    b64_payload = resolve_urls_b64(os.environ["URLS_B64"])
+    raw_text = base64.b64decode(b64_payload).decode("utf-8", "ignore")
     remote = os.environ.get("TARGET_REMOTE", "Drive").strip() or "Drive"
     folder = os.environ.get("TARGET_FOLDER", "Movies").strip().strip("/")
     extract_zips = os.environ.get("EXTRACT_ZIPS", "true").strip().lower() in ("true", "1", "yes")

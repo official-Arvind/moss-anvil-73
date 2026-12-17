@@ -447,7 +447,7 @@ def main():
             None,
         )
         if jcinema_entry:
-            jc_children = gdrive_list_children(access_token, jcinema_entry["id"])
+            jc_children = gdrive_list_root(tok, jcinema_entry["id"])
             for sub in jc_children:
                 sname = (sub.get("name") or "").strip()
                 if sub.get("mimeType") == "application/vnd.google-apps.folder":

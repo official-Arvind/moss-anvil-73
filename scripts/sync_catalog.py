@@ -56,12 +56,12 @@ def gdrive_about(tok):
     used = int(q.get("usage") or 0)
     return {"total_bytes": total, "used_bytes": used, "free_bytes": max(0, total - used)}
 
-def gdrive_list_root(tok):
+def gdrive_list_root(tok, parent_id="root"):
     out = []
     page_token = None
     while True:
         params = {
-            "q": "'root' in parents and trashed=false",
+            "q": f"'{parent_id}' in parents and trashed=false",
             "fields": "nextPageToken,files(id,name,mimeType,size)",
             "pageSize": 200,
         }

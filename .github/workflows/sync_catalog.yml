@@ -1,0 +1,31 @@
+name: Sync Cinema Catalog to Cloudflare D1
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: sync-catalog
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+      - name: Restore rclone config
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - name: Sync Drive + Google Photos + Artwork -> Cloudflare D1
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 scripts/sync_catalog.py

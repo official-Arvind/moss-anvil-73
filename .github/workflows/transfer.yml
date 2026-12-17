@@ -1,0 +1,71 @@
+name: Cloud URL to Drive Transfer
+
+on:
+  workflow_dispatch:
+    inputs:
+      urls_b64:
+        description: "Base64-encoded newline-separated URLs"
+        required: true
+        type: string
+      remote:
+        description: "Target rclone Drive remote"
+        required: true
+        default: "Drive"
+        type: string
+      folder:
+        description: "Target Drive folder"
+        required: true
+        default: "Movies"
+        type: string
+      extract_zips:
+        description: "Download & auto-extract ZIP archives"
+        required: false
+        default: "true"
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Maximize Runner Disk Space (~50GB+ free)
+        run: |
+          echo "=== Disk BEFORE ==="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules || true
+          echo "=== Disk AFTER ==="
+          df -h /
+      - name: Install aria2, unzip, rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 unzip p7zip-full rclone
+      - name: Configure rclone
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - name: Download, Extract & Upload to Google Drive
+        env:
+          URLS_B64: ${{ inputs.urls_b64 }}
+          TARGET_REMOTE: ${{ inputs.remote }}
+          TARGET_FOLDER: ${{ inputs.folder }}
+          EXTRACT_ZIPS: ${{ inputs.extract_zips }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 -u scripts/transfer_worker.py
+      - name: Sync new media to Cloudflare D1
+        if: success()
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 scripts/sync_catalog.py

@@ -1,0 +1,71 @@
+name: Build CloudStream 3 Plugin (.cs3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'cloudstream/**'
+      - '.github/workflows/build_cloudstream.yml'
+
+concurrency:
+  group: build-cloudstream
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK Licenses
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Setup Gradle 8.12
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+
+      - name: Compile JCinemaProvider.cs3
+        working-directory: cloudstream
+        run: |
+          gradle make makePluginsJson --no-daemon --stacktrace
+          ls -lh JCinemaProvider/build/*.cs3 build/plugins.json
+
+      - name: Publish .cs3 & plugins.json to Cloudflare Edge KV
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+        run: |
+          python3 - << 'EOF'
+          import base64, glob, json, os, urllib.request
+          cs3_files = glob.glob("cloudstream/JCinemaProvider/build/*.cs3")
+          assert cs3_files, "No .cs3 file produced!"
+          cs3_bytes = open(cs3_files[0], "rb").read()
+          plugins = json.load(open("cloudstream/build/plugins.json"))
+          for p in plugins:
+              p["url"] = "https://hub.rojgardirect.com/cloudstream/JCinema.cs3"
+              p["name"] = "J Cinema"
+              p["fileSize"] = len(cs3_bytes)
+          payload = {
+              "cs3_base64": base64.b64encode(cs3_bytes).decode(),
+              "plugins_json": plugins,
+              "version": plugins[0].get("version", 1) if plugins else 1,
+          }
+          req = urllib.request.Request(
+              "https://hub.rojgardirect.com/api/sync/cloudstream",
+              data=json.dumps(payload).encode(),
+              method="POST",
+              headers={"Content-Type": "application/json", "X-Sync-Secret": os.environ["SYNC_SECRET"], "User-Agent": "JCinema-Builder/6.0"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("Published to Cloudflare KV:", r.read().decode())
+          EOF

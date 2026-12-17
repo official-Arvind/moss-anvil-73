@@ -306,9 +306,55 @@ def main():
 
         rc = run_streamed(aria, on_aria)
         if rc != 0:
-            print(f"[FAIL] aria2c rc={rc}", flush=True)
+            print(f"[download] aria2c -x16 failed (rc={rc}); retrying single-connection...", flush=True)
+            shutil.rmtree(item_dir, ignore_errors=True)
+            os.makedirs(item_dir, exist_ok=True)
+            aria_single = [
+                "aria2c", "-x", "1", "-s", "1",
+                "--file-allocation=none",
+                "--allow-overwrite=true",
+                "--auto-file-renaming=false",
+                "--content-disposition-default-utf8=true",
+                "--check-certificate=false",
+                "--max-tries=3",
+                "--retry-wait=2",
+                f"--user-agent={ua}",
+                "--console-log-level=notice",
+                "--summary-interval=2",
+                "-d", item_dir, url
+            ]
+            if effective_out:
+                aria_single.extend(["-o", effective_out])
+            rc = run_streamed(aria_single, on_aria)
+
+        if rc != 0:
+            print(f"[download] aria2c single failed (rc={rc}); trying curl fallback...", flush=True)
+            shutil.rmtree(item_dir, ignore_errors=True)
+            os.makedirs(item_dir, exist_ok=True)
+            curl_out = os.path.join(item_dir, effective_out or f"file_{idx}_{int(time.time())}.bin")
+            curl_proc = subprocess.run(
+                [
+                    "curl", "-sS", "-f", "-L",
+                    "--retry", "3", "--retry-delay", "2",
+                    "-A", ua,
+                    "-w", "%{http_code}",
+                    "-o", curl_out,
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            http_code = (curl_proc.stdout or "").strip() or "unknown"
+            if curl_proc.returncode == 0 and os.path.exists(curl_out) and os.path.getsize(curl_out) > 0:
+                print(f"[download] curl fallback succeeded (HTTP {http_code})", flush=True)
+                rc = 0
+            else:
+                print(f"[FAIL] Download failed after all fallbacks (curl rc={curl_proc.returncode}, HTTP {http_code})", flush=True)
+                rc = curl_proc.returncode or 1
+
+        if rc != 0:
             fail += 1
-            rep.push(force=True, phase="failed", message=f"Download failed (aria2 rc={rc}) for {fname_hint}")
+            rep.push(force=True, phase="failed", message=f"Download failed (rc={rc}) for {fname_hint}")
             shutil.rmtree(item_dir, ignore_errors=True)
             continue
 

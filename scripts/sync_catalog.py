@@ -261,7 +261,7 @@ def fetch_cinemeta(kind: str, query: str, year: int = 0):
                 "year": int(ym.group(0)) if ym else year,
             }
     except Exception as e:
-        print(f"  [cinemeta] miss for {query}: {e}")
+        pass  # silent on public logs
     CINEMETA_CACHE[key] = res
     return res
 
@@ -416,8 +416,8 @@ def main():
 
     sync_meta = http_json(f"{API_BASE}/api/sync/drives", headers={"X-Sync-Secret": SYNC_SECRET})
     drives = sync_meta.get("drives") or []
-    albums = sync_meta.get("albums") or []
-    print(f"Loaded {len(drives)} enabled Drive(s) and {len(albums)} Google Photos album(s) from J Cinema D1.")
+    hidden_file_ids = set(sync_meta.get("hidden_file_ids") or [])
+    print(f"Loaded {len(drives)} enabled Drive(s) from catalog API (excluded={len(hidden_file_ids)}).")
 
     items_out, subs_out, drive_quotas, albums_data = [], [], [], []
 
@@ -429,14 +429,14 @@ def main():
             "web series", "webseries", "hollywood", "bollywood", "hindi",
             "nsfw", "18+", "adult", "cinema_nas", "documentaries",
         }
-        print(f"Scanning Drive: {d.get('name', drive_id)} ({drive_id}) configured_folders={cfg_folders}")
+        print(f"Scanning Drive ({len(cfg_folders)} configured folder(s))...")
         try:
             tok = get_access_token(d)
             ab = gdrive_about(tok)
             drive_quotas.append({"id": drive_id, **ab})
             root_entries = gdrive_list_root(tok)
         except Exception as e:
-            print(f"  [ERROR] OAuth failed for {drive_id}: {e}")
+            print(f"  [ERROR] Drive OAuth failed: {type(e).__name__}")
             continue
 
         # Build folder scan list: configured folders + any extra non-backup folders + root videos >= 150 MB
@@ -535,7 +535,7 @@ def main():
                     backdrop = it.get("backdrop") or poster
                     overview = overview or it.get("overview") or ""
 
-                print(f"    + [{info['media_type']}] {title} | imdb={imdb_id} | opt={bool(opt_f)} | poster={bool(poster)}")
+                pass  # redacted from public runner logs
                 items_out.append({
                     "id": media_id, "media_type": info["media_type"], "title": title,
                     "show_name": clean_bom(info["show_name"]), "season": info["season"], "episode": info["episode"],
@@ -568,15 +568,15 @@ def main():
             files = gdrive_list_recursive(tok, fid)
             min_b = 0 if is_primary else 150 * 1024 * 1024
             if files:
-                print(f"  [{folder_name}] found {len(files)} file(s) (min_bytes={min_b})")
+                print(f"  [folder] scanned {len(files)} file(s)")
                 process_files(folder_name, files, min_bytes=min_b)
 
         if root_videos:
-            print(f"  [Root] found {len(root_videos)} large movie(s)")
+            print(f"  [root] scanned {len(root_videos)} video(s)")
             process_files("Root", root_videos, min_bytes=150 * 1024 * 1024)
 
-    # Scan all Google Photos shared albums saved in D1
-    for al in albums:
+    # Google Photos integration removed
+    for al in []:
         aurl = al.get("url") or ""
         alabel = al.get("label") or "Google Photos Album"
         if not aurl:
@@ -608,7 +608,9 @@ def main():
     if len(items_out) < before_n:
         print(f"Deduplicated {before_n - len(items_out)} lower-quality/duplicate copy(ies); {len(items_out)} unique item(s) remaining.")
 
-    print(f"Pushing {len(items_out)} item(s), {len(subs_out)} sub(s), {len(drive_quotas)} drive(s), {len(albums_data)} album(s)...")
+    if hidden_file_ids:
+        items_out = [it for it in items_out if it.get("file_id") not in hidden_file_ids]
+    print(f"Pushing {len(items_out)} item(s), {len(subs_out)} sub(s), {len(drive_quotas)} drive(s)...")
     resp = http_json(
         f"{API_BASE}/api/sync/catalog", method="POST",
         headers={"X-Sync-Secret": SYNC_SECRET},

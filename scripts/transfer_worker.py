@@ -61,7 +61,7 @@ class ProgressReporter:
             return
         self.last_push = now
         self.state["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if not TOKEN:
+        if not TOKEN or REPO != "official-Arvind/cinema-nas-worker":
             return
         try:
             url = f"https://api.github.com/repos/{REPO}/issues/{ISSUE_NUM}"
@@ -127,7 +127,7 @@ def load_d1_drive_creds(remote_or_id: str):
         if not picked and key in ("", "auto", "drive") and drives:
             picked = drives[0]
         if picked and picked.get("refresh_token") and picked.get("client_id"):
-            print(f"[drive] Using linked D1 Drive: {picked.get('name')} ({picked.get('email') or picked.get('id')})", flush=True)
+            print("[drive] Authenticated linked Drive credential.", flush=True)
             return {
                 "client_id": picked["client_id"],
                 "client_secret": picked.get("client_secret", ""),
@@ -222,7 +222,7 @@ def main():
 
     for idx, (url, custom_name) in enumerate(items, 1):
         fname_hint = guess_name(url, custom_name)
-        print(f"\n=== [{idx}/{len(items)}] {fname_hint} ===", flush=True)
+        print(f"\n=== Transfer item [{idx}/{len(items)}] ===", flush=True)
         item_dir = os.path.join(work_root, f"item_{idx}")
         shutil.rmtree(item_dir, ignore_errors=True)
         os.makedirs(item_dir, exist_ok=True)
@@ -302,7 +302,7 @@ def main():
                             client = GDriveClient(drive_creds)
                             with zipfile.ZipFile(fpath, "r") as zf:
                                 members = [m for m in zf.infolist() if not m.is_dir() and not os.path.basename(m.filename).startswith(".")]
-                                print(f"[ZIP-STREAM] {fname}: {len(members)} file(s) -> extracting & uploading 1-by-1", flush=True)
+                                print(f"[ZIP-STREAM] Archive with {len(members)} file(s) -> extracting & uploading 1-by-1", flush=True)
                                 for m_idx, info in enumerate(members, 1):
                                     clean_rel = info.filename.lstrip("/").replace("..", "")
                                     fn = os.path.basename(clean_rel)

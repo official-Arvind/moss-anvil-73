@@ -25,6 +25,7 @@ data class JCItem(
     @JsonProperty("backdrop") val backdrop: String = "",
     @JsonProperty("overview") val overview: String = "",
     @JsonProperty("rating") val rating: Double = 0.0,
+    @JsonProperty("genres") val genres: String = "[]",
     @JsonProperty("subtitles") val subtitles: List<JCSubtitle> = emptyList(),
 )
 
@@ -37,10 +38,19 @@ class JCinemaProvider : MainAPI() {
     override var name = "J Cinema"
     override val hasMainPage = true
     override var lang = "en"
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.Cartoon, TvType.NSFW)
     override val mainPage = mainPageOf(
         "all" to "J Cinema",
     )
+
+    private fun parseGenres(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("[")) {
+            return AppUtils.tryParseJson<List<String>>(trimmed)?.filter { it.isNotBlank() } ?: emptyList()
+        }
+        return trimmed.split(",").map { it.trim() }.filter { it.isNotBlank() }
+    }
 
     private suspend fun fetchCatalog(): List<JCItem> {
         val ts = System.currentTimeMillis()
@@ -51,31 +61,60 @@ class JCinemaProvider : MainAPI() {
         return AppUtils.tryParseJson<JCCatalogResponse>(text)?.items ?: emptyList()
     }
 
+    private fun toMovieCard(m: JCItem): SearchResponse {
+        return newMovieSearchResponse(m.title, "$mainUrl/jc/movie/${m.id}", TvType.Movie) {
+            this.posterUrl = m.poster.ifBlank { null }
+            this.year = if (m.year > 0) m.year else null
+        }
+    }
+
+    private fun toSeriesCard(showName: String, eps: List<JCItem>): SearchResponse {
+        val first = eps.first()
+        return newTvSeriesSearchResponse(showName, "$mainUrl/jc/series/${java.net.URLEncoder.encode(showName, "UTF-8")}", TvType.TvSeries) {
+            this.posterUrl = first.poster.ifBlank { null }
+            this.year = if (first.year > 0) first.year else null
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val items = fetchCatalog()
-        val movieCards = items
-            .filter { it.mediaType == "movie" }
+        val movies = items.filter { it.mediaType == "movie" }
             .sortedWith(compareByDescending<JCItem> { it.year }.thenBy { it.title })
-            .map { m ->
-                newMovieSearchResponse(m.title, "$mainUrl/jc/movie/${m.id}", TvType.Movie) {
-                    this.posterUrl = m.poster.ifBlank { null }
-                    this.year = if (m.year > 0) m.year else null
-                }
-            }
-        val seriesCards = items
-            .filter { it.mediaType == "episode" }
+        val seriesMap = items.filter { it.mediaType == "episode" }
             .groupBy { it.showName.ifBlank { "Unknown Show" } }
-            .map { (showName, eps) ->
-                val first = eps.first()
-                newTvSeriesSearchResponse(showName, "$mainUrl/jc/series/${java.net.URLEncoder.encode(showName, "UTF-8")}", TvType.TvSeries) {
-                    this.posterUrl = first.poster.ifBlank { null }
-                    this.year = if (first.year > 0) first.year else null
-                }
-            }
 
         val lists = mutableListOf<HomePageList>()
-        if (movieCards.isNotEmpty()) lists.add(HomePageList("Latest Movies", movieCards))
-        if (seriesCards.isNotEmpty()) lists.add(HomePageList("J Cinema TV Series", seriesCards))
+        if (movies.isNotEmpty()) {
+            lists.add(HomePageList("Latest Movies", movies.map { toMovieCard(it) }))
+        }
+        if (seriesMap.isNotEmpty()) {
+            lists.add(HomePageList("TV Series", seriesMap.map { (name, eps) -> toSeriesCard(name, eps) }))
+        }
+
+        // Dynamic rows for EVERY tag/genre present in the catalog (Bollywood, Hollywood, Anime, Cartoon, Action, Sci-Fi, NSFW, etc.)
+        val tagBuckets = linkedMapOf<String, MutableList<SearchResponse>>()
+        val priorityTags = listOf("Bollywood", "Hollywood", "Cartoon", "Anime", "Action", "Sci-Fi", "Drama", "Thriller", "Comedy", "NSFW")
+        for (m in movies) {
+            for (g in parseGenres(m.genres)) {
+                tagBuckets.getOrPut(g) { mutableListOf() }.add(toMovieCard(m))
+            }
+        }
+        for ((showName, eps) in seriesMap) {
+            val first = eps.first()
+            for (g in parseGenres(first.genres)) {
+                tagBuckets.getOrPut(g) { mutableListOf() }.add(toSeriesCard(showName, eps))
+            }
+        }
+
+        val orderedTags = priorityTags.filter { tagBuckets.containsKey(it) } +
+            tagBuckets.keys.filter { it !in priorityTags }.sorted()
+        for (tag in orderedTags) {
+            val cards = tagBuckets[tag]
+            if (!cards.isNullOrEmpty()) {
+                lists.add(HomePageList(tag, cards))
+            }
+        }
+
         return newHomePageResponse(lists, hasNext = false)
     }
 
@@ -84,22 +123,21 @@ class JCinemaProvider : MainAPI() {
         val items = fetchCatalog()
         val out = mutableListOf<SearchResponse>()
 
-        items.filter { it.mediaType == "movie" && it.title.lowercase().contains(q) }.forEach { m ->
-            out.add(newMovieSearchResponse(m.title, "$mainUrl/jc/movie/${m.id}", TvType.Movie) {
-                this.posterUrl = m.poster.ifBlank { null }
-                this.year = if (m.year > 0) m.year else null
-            })
-        }
+        items.filter { m ->
+            m.mediaType == "movie" && (
+                m.title.lowercase().contains(q) ||
+                m.genres.lowercase().contains(q) ||
+                m.year.toString().contains(q)
+            )
+        }.forEach { out.add(toMovieCard(it)) }
 
-        items.filter { it.mediaType == "episode" && it.showName.lowercase().contains(q) }
-            .groupBy { it.showName }
-            .forEach { (showName, eps) ->
-                val first = eps.first()
-                out.add(newTvSeriesSearchResponse(showName, "$mainUrl/jc/series/${java.net.URLEncoder.encode(showName, "UTF-8")}", TvType.TvSeries) {
-                    this.posterUrl = first.poster.ifBlank { null }
-                    this.year = if (first.year > 0) first.year else null
-                })
+        items.filter { it.mediaType == "episode" }
+            .groupBy { it.showName.ifBlank { "Unknown Show" } }
+            .filter { (showName, eps) ->
+                showName.lowercase().contains(q) || eps.first().genres.lowercase().contains(q)
             }
+            .forEach { (showName, eps) -> out.add(toSeriesCard(showName, eps)) }
+
         return out
     }
 
@@ -108,11 +146,13 @@ class JCinemaProvider : MainAPI() {
         if (url.contains("/jc/movie/")) {
             val id = url.substringAfter("/jc/movie/")
             val m = items.find { it.id == id } ?: return null
+            val tagList = parseGenres(m.genres)
             return newMovieLoadResponse(m.title, url, TvType.Movie, m.id) {
                 this.posterUrl = m.poster.ifBlank { null }
                 this.backgroundPosterUrl = m.backdrop.ifBlank { m.poster.ifBlank { null } }
                 this.plot = m.overview.ifBlank { null }
                 this.year = if (m.year > 0) m.year else null
+                if (tagList.isNotEmpty()) this.tags = tagList
             }
         }
         if (url.contains("/jc/series/")) {
@@ -121,6 +161,7 @@ class JCinemaProvider : MainAPI() {
                 .sortedWith(compareBy({ it.season }, { it.episode }))
             if (eps.isEmpty()) return null
             val first = eps.first()
+            val tagList = parseGenres(first.genres)
             val csEps = eps.map { ep ->
                 newEpisode(ep.id) {
                     this.name = ep.title
@@ -135,6 +176,7 @@ class JCinemaProvider : MainAPI() {
                 this.backgroundPosterUrl = first.backdrop.ifBlank { first.poster.ifBlank { null } }
                 this.plot = first.overview.ifBlank { null }
                 this.year = if (first.year > 0) first.year else null
+                if (tagList.isNotEmpty()) this.tags = tagList
             }
         }
         return null

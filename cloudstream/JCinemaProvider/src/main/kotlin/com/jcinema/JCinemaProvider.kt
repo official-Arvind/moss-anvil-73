@@ -209,12 +209,12 @@ class JCinemaProvider : MainAPI() {
                 newExtractorLink(
                     source = this.name,
                     name = "J Cinema • 1080p Instant MP4",
-                    url = "$mainUrl/stream/${item.id}?variant=opt",
+                    url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = Qualities.P1080.value
                     this.referer = mainUrl
-                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
+                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
                 }
             )
         }
@@ -225,12 +225,12 @@ class JCinemaProvider : MainAPI() {
                 newExtractorLink(
                     source = this.name,
                     name = "J Cinema • Original Quality",
-                    url = "$mainUrl/stream/${item.id}?variant=original",
+                    url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = if (is4k) Qualities.P2160.value else Qualities.P1080.value
                     this.referer = mainUrl
-                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
+                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
                 }
             )
         }

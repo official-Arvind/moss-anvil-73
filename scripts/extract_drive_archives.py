@@ -134,6 +134,14 @@ def main():
     total_extracted_videos = 0
     total_deleted_archives = 0
 
+    # Always keep a handle to Primary Drive (5 TB) so low-quota secondary drives extract cleanly into Primary Drive
+    primary_drive = next((x for x in drives if x.get("id") == "drive_primary"), drives[0] if drives else None)
+    primary_client = GDriveClient({
+        "client_id": primary_drive["client_id"],
+        "client_secret": primary_drive["client_secret"],
+        "refresh_token": primary_drive["refresh_token"],
+    }) if primary_drive else None
+
     for idx, d in enumerate(drives, start=1):
         print(f"=== Processing Drive #{idx} ===", flush=True)
         client = GDriveClient({
@@ -141,6 +149,7 @@ def main():
             "client_secret": d["client_secret"],
             "refresh_token": d["refresh_token"],
         })
+        upload_client = primary_client or client
         client.ensure_token(); tok = client.access_token
 
         # Find 'J Cinema Archives' folder(s) at root (and legacy '_Archives' if any inside J Cinema)
@@ -199,7 +208,7 @@ def main():
                     v_mb = os.path.getsize(fp) / (1024 * 1024)
                     kind = "Shows" if target_folder.startswith("J Cinema/Shows/") else "Movies"
                     print(f"  -> Uploading extracted video ({v_mb:.1f} MB) -> {kind}...", flush=True)
-                    fid = client.upload_file_resumable(fp, target_folder, remote_name=fn)
+                    fid = upload_client.upload_file_resumable(fp, target_folder, remote_name=fn)
                     if fid:
                         uploaded_ok += 1
                         total_extracted_videos += 1

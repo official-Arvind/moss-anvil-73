@@ -1,0 +1,33 @@
+name: Extract Drive Archives & Cleanup
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: extract-archives
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /tmp
+      - name: Install archive tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip p7zip-full unrar-free
+      - name: Extract archives -> J Cinema & delete zips/folders
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 -u scripts/extract_drive_archives.py
+      - name: Sync Cinema Catalog to Cloudflare D1
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 -u scripts/sync_catalog.py

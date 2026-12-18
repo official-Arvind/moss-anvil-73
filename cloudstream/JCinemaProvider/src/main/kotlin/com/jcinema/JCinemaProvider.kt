@@ -147,7 +147,7 @@ class JCinemaProvider : MainAPI() {
             val id = url.substringAfter("/jc/movie/")
             val m = items.find { it.id == id } ?: return null
             val tagList = parseGenres(m.genres)
-            return newMovieLoadResponse(m.title, url, TvType.Movie, m.id) {
+            return newMovieLoadResponse(m.title, url, TvType.Movie, "$mainUrl/jc/id/${m.id}") {
                 this.posterUrl = m.poster.ifBlank { null }
                 this.backgroundPosterUrl = m.backdrop.ifBlank { m.poster.ifBlank { null } }
                 this.plot = m.overview.ifBlank { null }
@@ -163,7 +163,7 @@ class JCinemaProvider : MainAPI() {
             val first = eps.first()
             val tagList = parseGenres(first.genres)
             val csEps = eps.map { ep ->
-                newEpisode(ep.id) {
+                newEpisode("$mainUrl/jc/id/${ep.id}") {
                     this.name = ep.title
                     this.season = if (ep.season > 0) ep.season else 1
                     this.episode = if (ep.episode > 0) ep.episode else 1
@@ -189,7 +189,14 @@ class JCinemaProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val items = fetchCatalog()
-        val item = items.find { it.id == data } ?: return false
+        val cleanData = java.net.URLDecoder.decode(data.trim().trim('"'), "UTF-8")
+            .substringBefore("?")
+            .substringBefore("#")
+            .substringAfterLast("/")
+            .trim()
+        val item = items.find { it.id == data || it.id == cleanData }
+            ?: items.find { data.contains(it.id) }
+            ?: return false
 
         item.subtitles.forEach { sub ->
             subtitleCallback.invoke(
@@ -206,6 +213,8 @@ class JCinemaProvider : MainAPI() {
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = Qualities.P1080.value
+                    this.referer = mainUrl
+                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
                 }
             )
         }
@@ -220,9 +229,11 @@ class JCinemaProvider : MainAPI() {
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = if (is4k) Qualities.P2160.value else Qualities.P1080.value
+                    this.referer = mainUrl
+                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
                 }
             )
         }
-        return true
+        return item.optFileId.isNotBlank() || item.gdriveFileId.isNotBlank()
     }
 }

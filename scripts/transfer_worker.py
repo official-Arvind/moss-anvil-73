@@ -190,32 +190,25 @@ def ensure_jcinema_folder(folder: str) -> str:
     return f"J Cinema/{f}"
 
 def compute_organized_subfolder(base_folder: str, filename: str) -> str:
-    """Organize every movie into J Cinema/Movies/<Title (Year)> and every series into J Cinema/Shows/<Series>/Season XX."""
-    base = ensure_jcinema_folder(base_folder)
+    """Enforce strict 2-folder Drive structure:
+    - Movies -> J Cinema/Movies (flat, no per-movie subfolders)
+    - Shows  -> J Cinema/Shows/<Show Name> (one subfolder per show, no Season XX nesting)
+    """
+    base_low = (base_folder or "").strip().lower()
     stem = os.path.splitext(filename)[0]
     clean = re.sub(r"[._]+", " ", stem)
     sm = re.search(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b", clean)
-    if sm:
-        season_num = int(sm.group(1))
-        show_raw = clean[:sm.start()].strip(" -–—[]()")
-        show_name = sanitize_filename(re.sub(r"\s+", " ", show_raw).strip() or "Series")
-        low_base = base.lower()
-        if any(k in low_base for k in ("anime", "cartoon", "shows", "series")):
-            root_cat = base
-        else:
-            root_cat = "J Cinema/Shows"
-        return f"{root_cat}/{show_name}/Season {season_num:02d}"
-    ym = re.search(r"\b(19\d{2}|20\d{2})\b", clean)
-    if ym:
-        title_raw = clean[:ym.start()].strip(" -–—[]()")
-        title_clean = sanitize_filename(re.sub(r"\s+", " ", title_raw).strip())
-        if title_clean:
-            return f"{base}/{title_clean} ({ym.group(1)})"
-    cut = re.split(r"(?i)\b(2160p|1080p|720p|480p|4k|web[- ]?dl|webrip|bluray|brrip|hdrip|hevc|x264|x265|10bit|hdr|ddp|hindi|english|dual)\b", clean)[0]
-    title_clean = sanitize_filename(re.sub(r"\s+", " ", cut).strip(" -–—[]()"))
-    if title_clean and len(title_clean) >= 2:
-        return f"{base}/{title_clean}"
-    return base
+    if not sm:
+        sm = re.search(r"(?i)\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b", clean)
+    if sm or any(k in base_low for k in ("shows", "series")):
+        show_raw = clean[:sm.start()].strip(" -–—[]()") if sm else re.split(
+            r"(?i)\b(2160p|1080p|720p|480p|4k|web[- ]?dl|webrip|bluray|hevc|x264|x265|10bit|hdr|hindi|english|dual)\b",
+            clean
+        )[0].strip(" -–—[]()")
+        show_raw = re.sub(r"(?i)\b(19\d{2}|20\d{2})\b", "", show_raw).strip(" -–—[]()")
+        show_name = sanitize_filename(re.sub(r"\s+", " ", show_raw).strip() or "Unknown Show")
+        return f"J Cinema/Shows/{show_name}"
+    return "J Cinema/Movies"
 
 def extract_universal_archive(fpath: str, out_dir: str) -> bool:
     """Extract ANY archive format (.zip, .rar, .7z, .tar.*, .gz, .bz2, .xz, .iso) into out_dir."""

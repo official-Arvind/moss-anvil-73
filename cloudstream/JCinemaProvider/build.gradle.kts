@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "J Cinema — Stream your private 4K & 1080p Cloudflare Edge Google Drive library"

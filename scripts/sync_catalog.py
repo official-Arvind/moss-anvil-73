@@ -75,6 +75,37 @@ def gdrive_list_root(tok, parent_id="root"):
             break
     return out
 
+def gdrive_ensure_folder(tok, parent_id, name):
+    safe_name = name.replace("'", "\\'")
+    params = {
+        "q": f"'{parent_id}' in parents and name='{safe_name}' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+        "fields": "files(id,name)",
+        "pageSize": 5,
+    }
+    d = http_json("https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params),
+                  headers={"Authorization": f"Bearer {tok}"})
+    files = d.get("files") or []
+    if files:
+        return files[0]["id"]
+    created = http_json(
+        "https://www.googleapis.com/drive/v3/files?fields=id,name",
+        method="POST",
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        body={"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]},
+    )
+    return created["id"]
+
+def gdrive_move_file(tok, file_id, old_parent_id, new_parent_id):
+    if old_parent_id == new_parent_id:
+        return
+    params = {"addParents": new_parent_id, "removeParents": old_parent_id, "fields": "id,parents"}
+    http_json(
+        f"https://www.googleapis.com/drive/v3/files/{file_id}?" + urllib.parse.urlencode(params),
+        method="PATCH",
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        body={},
+    )
+
 def gdrive_list_recursive(tok, folder_id, prefix=""):
     out = []
     page_token = None
@@ -439,30 +470,48 @@ def main():
             print(f"  [ERROR] Drive OAuth failed: {type(e).__name__}")
             continue
 
-        # STRICT ISOLATION: ONLY scan inside the dedicated 'J Cinema' root folder so personal Drive files are NEVER touched or indexed.
+        # STRICT 2-FOLDER ISOLATION: Auto-ensure J Cinema/Movies & J Cinema/Shows on every enabled Drive.
+        # Auto-route loose video files inside J Cinema/ or J Cinema/Shows/ into the right folder/show subfolder.
         folders_to_scan = []
         root_videos = []
-        jcinema_entry = next(
-            (e for e in root_entries if e.get("mimeType") == "application/vnd.google-apps.folder" and (e.get("name") or "").strip().lower() == "j cinema"),
-            None,
-        )
-        if jcinema_entry:
-            jc_children = gdrive_list_root(tok, jcinema_entry["id"])
+        try:
+            jc_id = gdrive_ensure_folder(tok, "root", "J Cinema")
+            movies_id = gdrive_ensure_folder(tok, jc_id, "Movies")
+            shows_id = gdrive_ensure_folder(tok, jc_id, "Shows")
+
+            # Auto-route any loose video files dropped directly in J Cinema/ root
+            jc_children = gdrive_list_root(tok, jc_id)
             for sub in jc_children:
                 sname = (sub.get("name") or "").strip()
                 if sub.get("mimeType") == "application/vnd.google-apps.folder":
-                    folders_to_scan.append((sname, sub["id"], True))
-                else:
-                    ext = pathlib.PurePosixPath(sname).suffix.lower()
-                    if ext in VIDEO_EXTS:
-                        root_videos.append({"ID": sub["id"], "Name": sname, "Path": f"J Cinema/{sname}", "Size": int(sub.get("size") or 0)})
-            print(f"  [J Cinema] isolated folder active ({len(folders_to_scan)} subfolder(s))")
-        else:
-            # Fallback only if J Cinema folder hasn't been created on this Drive yet (configured media folders only, never personal root)
-            for entry in root_entries:
-                ename = entry.get("name") or ""
-                if entry.get("mimeType") == "application/vnd.google-apps.folder" and ename.lower() in cfg_lower:
-                    folders_to_scan.append((ename, entry["id"], True))
+                    continue
+                ext = pathlib.PurePosixPath(sname).suffix.lower()
+                if ext in VIDEO_EXTS:
+                    info_tmp = parse_media_info("Root", sname)
+                    if info_tmp["media_type"] == "episode":
+                        show_sub_id = gdrive_ensure_folder(tok, shows_id, info_tmp["show_name"] or "Unknown Show")
+                        gdrive_move_file(tok, sub["id"], jc_id, show_sub_id)
+                    else:
+                        gdrive_move_file(tok, sub["id"], jc_id, movies_id)
+
+            # Auto-organize any loose episode files dropped directly in J Cinema/Shows/ into J Cinema/Shows/<Show Name>/
+            shows_children = gdrive_list_root(tok, shows_id)
+            for sub in shows_children:
+                if sub.get("mimeType") == "application/vnd.google-apps.folder":
+                    continue
+                sname = (sub.get("name") or "").strip()
+                ext = pathlib.PurePosixPath(sname).suffix.lower()
+                if ext in VIDEO_EXTS:
+                    info_tmp = parse_media_info("Shows", sname)
+                    show_folder_name = info_tmp.get("show_name") or "Unknown Show"
+                    show_sub_id = gdrive_ensure_folder(tok, shows_id, show_folder_name)
+                    gdrive_move_file(tok, sub["id"], shows_id, show_sub_id)
+
+            folders_to_scan = [("Movies", movies_id, True), ("Shows", shows_id, True)]
+            print("  [J Cinema] strict 2-folder mode active (Movies, Shows)")
+        except Exception as e:
+            print(f"  [ERROR] J Cinema folder setup failed: {type(e).__name__}")
+            continue
 
         def process_files(folder_label, files, min_bytes=0):
             originals, optimized, sub_files = {}, {}, []

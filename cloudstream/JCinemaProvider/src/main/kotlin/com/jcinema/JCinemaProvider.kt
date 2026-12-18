@@ -38,21 +38,32 @@ class JCinemaProvider : MainAPI() {
     override val hasMainPage = true
     override var lang = "en"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+    override val mainPage = mainPageOf(
+        "all" to "J Cinema",
+    )
 
     private suspend fun fetchCatalog(): List<JCItem> {
-        val text = app.get("$mainUrl/api/catalog").text
+        val ts = System.currentTimeMillis()
+        val text = app.get(
+            "$mainUrl/api/catalog?t=$ts",
+            headers = mapOf("Cache-Control" to "no-cache, no-store"),
+        ).text
         return AppUtils.tryParseJson<JCCatalogResponse>(text)?.items ?: emptyList()
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val items = fetchCatalog()
-        val movieCards = items.filter { it.mediaType == "movie" }.map { m ->
-            newMovieSearchResponse(m.title, "$mainUrl/jc/movie/${m.id}", TvType.Movie) {
-                this.posterUrl = m.poster.ifBlank { null }
-                this.year = if (m.year > 0) m.year else null
+        val movieCards = items
+            .filter { it.mediaType == "movie" }
+            .sortedWith(compareByDescending<JCItem> { it.year }.thenBy { it.title })
+            .map { m ->
+                newMovieSearchResponse(m.title, "$mainUrl/jc/movie/${m.id}", TvType.Movie) {
+                    this.posterUrl = m.poster.ifBlank { null }
+                    this.year = if (m.year > 0) m.year else null
+                }
             }
-        }
-        val seriesCards = items.filter { it.mediaType == "episode" }
+        val seriesCards = items
+            .filter { it.mediaType == "episode" }
             .groupBy { it.showName.ifBlank { "Unknown Show" } }
             .map { (showName, eps) ->
                 val first = eps.first()
@@ -63,7 +74,7 @@ class JCinemaProvider : MainAPI() {
             }
 
         val lists = mutableListOf<HomePageList>()
-        if (movieCards.isNotEmpty()) lists.add(HomePageList("J Cinema Movies", movieCards))
+        if (movieCards.isNotEmpty()) lists.add(HomePageList("Latest Movies", movieCards))
         if (seriesCards.isNotEmpty()) lists.add(HomePageList("J Cinema TV Series", seriesCards))
         return newHomePageResponse(lists, hasNext = false)
     }

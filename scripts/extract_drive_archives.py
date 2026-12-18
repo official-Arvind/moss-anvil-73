@@ -141,7 +141,7 @@ def main():
             "client_secret": d["client_secret"],
             "refresh_token": d["refresh_token"],
         })
-        tok = client.ensure_token()
+        client.ensure_token(); tok = client.access_token
 
         # Find 'J Cinema Archives' folder(s) at root (and legacy '_Archives' if any inside J Cinema)
         arc_folders = gdrive_list(tok, "name = 'J Cinema Archives' and mimeType = 'application/vnd.google-apps.folder' and trashed = false")
@@ -166,7 +166,7 @@ def main():
                 local_arc = os.path.join(work_root, f"archive{ext}")
                 extract_dir = os.path.join(work_root, "out")
 
-                tok = client.ensure_token()
+                client.ensure_token(); tok = client.access_token
                 gdrive_download_file(tok, arc["id"], local_arc)
                 print("  -> Extracting archive...", flush=True)
                 ok = extract_universal(local_arc, extract_dir)
@@ -207,7 +207,7 @@ def main():
                     os.remove(fp)
 
                 if uploaded_ok == len(vids):
-                    tok = client.ensure_token()
+                    client.ensure_token(); tok = client.access_token
                     gdrive_delete_permanent(tok, arc["id"])
                     total_deleted_archives += 1
                     print(f"  -> Verified {uploaded_ok}/{len(vids)} uploaded; permanently deleted source archive.", flush=True)
@@ -217,7 +217,7 @@ def main():
                 shutil.rmtree(work_root, ignore_errors=True)
 
             # Delete archive folder permanently if now empty
-            tok = client.ensure_token()
+            client.ensure_token(); tok = client.access_token
             remaining = gdrive_list(tok, f"'{af['id']}' in parents and trashed = false")
             if not remaining:
                 gdrive_delete_permanent(tok, af["id"])

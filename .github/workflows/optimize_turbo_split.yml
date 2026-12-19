@@ -1,0 +1,124 @@
+name: Turbo Split Optimize (4x Distributed Runners per Movie)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunks:
+        description: 'Parallel runners per movie (2, 4, or 6)'
+        required: false
+        default: '4'
+
+concurrency:
+  group: optimize-turbo-split
+  cancel-in-progress: false
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      has_file: ${{ steps.pick.outputs.has_file }}
+      item_json: ${{ steps.pick.outputs.item_json }}
+      chunk_matrix: ${{ steps.pick.outputs.chunk_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+      - name: Restore rclone config
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - name: Pick highest-priority unoptimized movie
+        id: pick
+        env:
+          MAX_FILES: '1'
+          CHUNKS: ${{ github.event.inputs.chunks || '4' }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess
+          out = subprocess.check_output(["python3", "scripts/optimize_media.py", "--discover"], text=True).strip()
+          items = json.loads(out) if out else []
+          n = max(2, min(8, int(os.environ.get("CHUNKS", "4"))))
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          with open(gh_out, "a") as f:
+              if not items:
+                  f.write("has_file=false\nitem_json={}\nchunk_matrix=[]\n")
+              else:
+                  f.write("has_file=true\n")
+                  f.write("item_json=" + json.dumps(items[0], separators=(",", ":")) + "\n")
+                  f.write("chunk_matrix=" + json.dumps(list(range(n))) + "\n")
+          EOF
+
+  encode_chunk:
+    needs: pick
+    if: needs.pick.outputs.has_file == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      max-parallel: 8
+      matrix:
+        chunk: ${{ fromJson(needs.pick.outputs.chunk_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg & rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg rclone
+      - name: Restore rclone config
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - name: Encode parallel chunk ${{ matrix.chunk }}
+        env:
+          ITEM_JSON: ${{ needs.pick.outputs.item_json }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+          CHUNKS: ${{ github.event.inputs.chunks || '4' }}
+        run: |
+          mkdir -p /tmp/chunks_out
+          printf -v CID "%02d" "${{ matrix.chunk }}"
+          python3 scripts/optimize_media.py --single "$ITEM_JSON" --chunk-index "${{ matrix.chunk }}" --chunk-total "$CHUNKS" --chunk-out "/tmp/chunks_out/chunk_${CID}.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: /tmp/chunks_out/chunk_*.mp4
+          retention-days: 1
+
+  stitch_and_sync:
+    needs: [pick, encode_chunk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg & rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg rclone
+      - name: Restore rclone config
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/all_chunks
+      - name: Stitch chunks losslessly & upload to Drive
+        env:
+          ITEM_JSON: ${{ needs.pick.outputs.item_json }}
+        run: python3 scripts/optimize_media.py --single "$ITEM_JSON" --stitch-dir /tmp/all_chunks
+      - name: Resync Cloudflare D1 catalog
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 scripts/sync_catalog.py

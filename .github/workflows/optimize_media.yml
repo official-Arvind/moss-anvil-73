@@ -1,12 +1,12 @@
-name: Optimize Media to 1080p Instant MP4
+name: Optimize Media to Reference 1080p MP4 (16x Parallel)
 
 on:
   workflow_dispatch:
     inputs:
       max_files:
-        description: 'Max videos to optimize in parallel'
+        description: 'Max videos to optimize in parallel (up to 20)'
         required: false
-        default: '6'
+        default: '16'
 
 concurrency:
   group: optimize-media
@@ -35,7 +35,7 @@ jobs:
       - name: Discover unoptimized videos
         id: scan
         env:
-          MAX_FILES: ${{ github.event.inputs.max_files || '6' }}
+          MAX_FILES: ${{ github.event.inputs.max_files || '16' }}
         run: |
           MATRIX=$(python3 scripts/optimize_media.py --discover)
           echo "Pending matrix: $MATRIX"
@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 16
       matrix:
         item: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:

@@ -20,7 +20,7 @@ import sys
 import urllib.request
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi"}
-SCAN_DIRS = ("Movies", "Shows", "Anime", "Series")
+SCAN_DIRS = ("J Cinema/Movies", "J Cinema/Shows")
 MAX_FILES = int(os.environ.get("MAX_FILES", "6"))
 API_BASE = os.environ.get("CINEMA_API_BASE", "https://hub.rojgardirect.com").rstrip("/")
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
@@ -84,6 +84,7 @@ def discover_pending():
                 "media_id": make_id(canon_key),
                 "name": p.name[:60],
             })
+    pending.sort(key=lambda x: (0 if "av1" in x["rel"].lower() else 1, x["rel"]))
     return pending[:MAX_FILES]
 
 

@@ -204,35 +204,69 @@ class JCinemaProvider : MainAPI() {
             )
         }
 
-        if (item.optFileId.isNotBlank()) {
+        val fp = item.filePath
+        val isAv1 = fp.contains(".av1.", ignoreCase = true) || fp.contains("av1-", ignoreCase = true) || fp.contains(" av1 ", ignoreCase = true)
+        val is4k = fp.contains("2160", ignoreCase = true) || fp.contains("4k", ignoreCase = true) || fp.contains("uhd", ignoreCase = true)
+        val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
+
+        // If original is AV1 (unsupported on older Android TV hardware) and a TV-compatible H.264 opt exists, prefer H.264 first.
+        // Otherwise ALWAYS emit Original / 4K Master FIRST with highest quality so CloudStream plays 4K / best quality by default.
+        if (isAv1 && item.optFileId.isNotBlank()) {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "J Cinema • 1080p Instant MP4",
+                    name = "J Cinema • 1080p H.264 (TV Compatible)",
                     url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = Qualities.P1080.value
                     this.referer = mainUrl
-                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
+                    this.headers = hdrs
                 }
             )
-        }
-
-        if (item.gdriveFileId.isNotBlank()) {
-            val is4k = item.filePath.contains("2160", ignoreCase = true) || item.filePath.contains("4k", ignoreCase = true)
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = "J Cinema • Original Quality",
-                    url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.quality = if (is4k) Qualities.P2160.value else Qualities.P1080.value
-                    this.referer = mainUrl
-                    this.headers = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
-                }
-            )
+            if (item.gdriveFileId.isNotBlank()) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "J Cinema • Original AV1 Source",
+                        url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.quality = Qualities.P720.value
+                        this.referer = mainUrl
+                        this.headers = hdrs
+                    }
+                )
+            }
+        } else {
+            if (item.gdriveFileId.isNotBlank()) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = if (is4k) "J Cinema • 4K Original Master" else "J Cinema • Original Master",
+                        url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.quality = if (is4k) Qualities.P2160.value else Qualities.P1080.value
+                        this.referer = mainUrl
+                        this.headers = hdrs
+                    }
+                )
+            }
+            if (item.optFileId.isNotBlank()) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "J Cinema • 1080p Fast Fallback",
+                        url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.quality = if (is4k) Qualities.P1080.value else Qualities.P720.value
+                        this.referer = mainUrl
+                        this.headers = hdrs
+                    }
+                )
+            }
         }
         return item.optFileId.isNotBlank() || item.gdriveFileId.isNotBlank()
     }

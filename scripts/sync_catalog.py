@@ -530,15 +530,25 @@ def main():
                 if re.search(r"\s*-\s*1080p$", stem, re.IGNORECASE) and ext == ".mp4":
                     base_stem = re.sub(r"\s*-\s*1080p$", "", stem, flags=re.IGNORECASE)
                     optimized[(parent, base_stem.lower())] = f
+                elif re.search(r"\s*-\s*4K-H264$", stem, re.IGNORECASE) and ext == ".mp4":
+                    base_stem = re.sub(r"\s*-\s*4K-H264$", "", stem, flags=re.IGNORECASE)
+                    optimized[(parent, base_stem.lower() + "::4k_h264")] = f
+                elif re.search(r"\s*-\s*4K-HEVC$", stem, re.IGNORECASE) and ext == ".mp4":
+                    base_stem = re.sub(r"\s*-\s*4K-HEVC$", "", stem, flags=re.IGNORECASE)
+                    optimized[(parent, base_stem.lower() + "::4k_hevc")] = f
                 else:
                     originals[(parent, stem.lower())] = (rel, f)
 
             for (parent, bstem), opt_f in optimized.items():
+                if "::4k_" in bstem:
+                    continue
                 if (parent, bstem) not in originals:
                     originals[(parent, bstem)] = (opt_f["Path"], opt_f)
 
             for (parent, stem_low), (rel, orig_f) in originals.items():
                 opt_f = optimized.get((parent, stem_low))
+                uhd_h264_f = optimized.get((parent, stem_low + "::4k_h264"))
+                uhd_hevc_f = optimized.get((parent, stem_low + "::4k_hevc"))
                 info = parse_media_info(folder_label, rel)
                 full_path = f"{folder_label}/{rel}" if folder_label != "Root" else rel
                 media_id = make_id(f"{drive_id}:{full_path}")
@@ -599,6 +609,10 @@ def main():
                     "year": year, "file_path": full_path, "gdrive_file_id": orig_f["ID"],
                     "opt_file_id": opt_f["ID"] if opt_f else "",
                     "size_bytes": orig_f["Size"], "opt_size": opt_f["Size"] if opt_f else 0,
+                    "uhd_h264_file_id": uhd_h264_f["ID"] if uhd_h264_f else "",
+                    "uhd_h264_size": uhd_h264_f["Size"] if uhd_h264_f else 0,
+                    "uhd_hevc_file_id": uhd_hevc_f["ID"] if uhd_hevc_f else "",
+                    "uhd_hevc_size": uhd_hevc_f["Size"] if uhd_hevc_f else 0,
                     "duration_sec": 0, "poster": poster, "backdrop": backdrop, "overview": overview,
                     "rating": rating, "genres": genres, "imdb_id": imdb_id, "drive_id": drive_id,
                 })

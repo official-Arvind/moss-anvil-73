@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """
-J CINEMA v12.1 — Reference-Quality Parallel & Distributed Cloud Media Optimizer
-- Smart Fast-Path: Remuxes already-compatible 8-bit H.264 <=1080p SDR sources with `-c:v copy` in ~15s (ZERO quality loss).
-- Reference-Quality 1080p Transcode (for AV1 / 10-bit HEVC / 4K / HDR):
-  * Lanczos scaler + Hable filmic HDR->SDR tonemapping (only when HDR detected)
-  * libx264 High@4.1 yuv420p, CRF 18, preset faster, maxrate 14M, bufsize 28M, aq-mode=3:bframes=4:ref=4
-  * Preserves ALL audio languages (`-map 0:a?`) at crisp AAC 256k stereo + language metadata
-  * Extracts embedded text subtitles -> Cloudflare D1 WebVTT
-- Supports BOTH:
-  1. Multi-file parallel matrix (`--discover` + `--single`, up to 16 concurrent GitHub Actions runners)
-  2. Intra-file distributed parallel chunk encoding (`--chunk-index i --chunk-total N` + `--stitch`) across 4-8 runners per heavy movie!
+J CINEMA v13.0 — Dual-Codec 4K (HEVC + H.264) + Reference 1080p Parallel Cloud Optimizer
+- Clean human-readable movie/episode titles displayed directly in GitHub Actions job names & Step Summary.
+- For 4K sources (2160p/4K/UHD), generates up to 3 parallel sibling tiers:
+  1. `<stem> - 4K-HEVC.mp4`  (Modern TVs: 2160p HEVC Main10 CRF 19 or lossless `-c:v copy` remux)
+  2. `<stem> - 4K-H264.mp4`  (Older TVs/browsers: 2160p 8-bit H.264 High@5.1 yuv420p, Hable HDR->SDR, CRF 19, 24M)
+  3. `<stem> - 1080p.mp4`    (Best-quality 1080p Universal Master: Lanczos, Hable HDR->SDR, CRF 18, 14M)
+- For non-4K sources (1080p/720p), generates `<stem> - 1080p.mp4` (lossless `-c:v copy` if already clean 8-bit H.264).
+- Preserves ALL audio languages (`-map 0:a?`) at AAC 256k + extracts embedded subtitles -> Cloudflare D1 WebVTT.
 """
 
 import argparse
 import hashlib
 import json
-import math
 import os
 import pathlib
 import re
@@ -31,6 +28,9 @@ API_BASE = os.environ.get("CINEMA_API_BASE", "https://hub.rojgardirect.com").rst
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
 TMP_DIR = pathlib.Path("/tmp/nas_opt")
 CPU_COUNT = str(max(2, os.cpu_count() or 4))
+
+SIBLING_RE = re.compile(r"\s*-\s*(1080p|4K-H264|4K-HEVC)$", re.IGNORECASE)
+IS_4K_RE = re.compile(r"(2160p|\b4k\b|\buhd\b)", re.IGNORECASE)
 
 
 def run(cmd, check=True, capture=False):
@@ -48,9 +48,29 @@ def make_id(key: str) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
-def build_target_rel(rel_path: str) -> str:
+def pretty_title(rel_path: str) -> str:
     p = pathlib.PurePosixPath(rel_path)
-    new_name = f"{p.stem} - 1080p.mp4"
+    stem = SIBLING_RE.sub("", p.stem)
+    s = re.sub(r"[._]+", " ", stem).strip()
+    m_ep = re.search(r"\b(S\d{1,2}E\d{1,2})\b", s, re.I)
+    m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    cut = len(s)
+    m_q = re.search(r"\b(2160p|1080p|720p|480p|4k|uhd|web-?dl|webrip|bluray|hevc|x265|x264|h\.?264|h\.?265|10bit|hdr|dovi|av1|nf|dsnp|amzn|multi|dual)\b", s, re.I)
+    if m_q:
+        cut = min(cut, m_q.start())
+    if m_yr and m_yr.start() > 2:
+        cut = min(cut, m_yr.start())
+    clean = re.sub(r"[\(\[\-\s]+$", "", s[:cut]).strip() or s[:40]
+    if m_ep and m_ep.group(1).upper() not in clean.upper():
+        clean = f"{clean} {m_ep.group(1).upper()}"
+    elif m_yr and m_yr.group(1) not in clean:
+        clean = f"{clean} ({m_yr.group(1)})"
+    return clean[:55]
+
+
+def build_target_rel(rel_path: str, profile: str) -> str:
+    p = pathlib.PurePosixPath(rel_path)
+    new_name = f"{p.stem} - {profile}.mp4"
     return str(p.parent / new_name) if str(p.parent) != "." else new_name
 
 
@@ -71,32 +91,40 @@ def discover_pending():
             ext = p.suffix.lower()
             if ext not in VIDEO_EXTS:
                 continue
-            if p.name.lower().endswith(" - 1080p.mp4"):
+            if ext == ".mp4" and SIBLING_RE.search(p.stem):
                 continue
+            is_4k = bool(IS_4K_RE.search(p.name))
             needs_opt = (ext != ".mp4") or bool(re.search(r"(2160p|4k|uhd|hevc|x265|10bit|hdr|dovi|av1)", p.name, re.I))
             if not needs_opt:
                 continue
-            target_rel = build_target_rel(rel)
-            if target_rel in file_set:
-                continue
-            base_stem = re.sub(r"\s*-\s*1080p$", "", p.stem, flags=re.IGNORECASE)
+            profiles = ["4K-HEVC", "4K-H264", "1080p"] if is_4k else ["1080p"]
+            base_stem = SIBLING_RE.sub("", p.stem)
             canon_key = f"Drive/{root_dir}/" + (str(p.parent / base_stem) if str(p.parent) != "." else base_stem)
-            pending.append({
-                "remote": "Drive",
-                "root_dir": root_dir,
-                "rel": rel,
-                "target_rel": target_rel,
-                "media_id": make_id(canon_key),
-                "name": p.name[:60],
-            })
-    # Prioritize AV1 first (TV black-screen fix), then 4K/HDR, then everything else
+            title = pretty_title(rel)
+            for prof in profiles:
+                target_rel = build_target_rel(rel, prof)
+                if target_rel in file_set:
+                    continue
+                pending.append({
+                    "remote": "Drive",
+                    "root_dir": root_dir,
+                    "rel": rel,
+                    "target_rel": target_rel,
+                    "profile": prof,
+                    "media_id": make_id(canon_key),
+                    "title": title,
+                    "name": f"{title} [{prof}]"[:68],
+                })
+
     def prio(x):
         rl = x["rel"].lower()
+        prof_ord = {"1080p": 0, "4K-HEVC": 1, "4K-H264": 2}.get(x["profile"], 3)
         if "av1" in rl:
-            return (0, rl)
-        if any(k in rl for k in ("2160p", "4k", "dovi", "hdr")):
-            return (1, rl)
-        return (2, rl)
+            return (0, prof_ord, rl)
+        if IS_4K_RE.search(rl):
+            return (1, prof_ord, rl)
+        return (2, prof_ord, rl)
+
     pending.sort(key=prio)
     return pending[:MAX_FILES]
 
@@ -187,94 +215,135 @@ def extract_and_upload_subtitles(local_in: pathlib.Path, media_id: str):
             print("Subtitle upload warning:", e)
 
 
-def encode_reference_1080p(src_path: pathlib.Path, dst_path: pathlib.Path, ss=None, dur=None):
+def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str = "1080p", ss=None, dur=None):
     info = probe_video_info(src_path)
-    print(f"Probed {src_path.name}: {json.dumps(info)}", flush=True)
+    print(f"Probed {src_path.name} for [{profile}]: {json.dumps(info)}", flush=True)
 
-    # Smart Lossless Remux Fast-Path (already 8-bit H.264 <=1080p SDR -> ~15 seconds, ZERO video quality loss!)
-    can_copy_video = (
+    pre_input = ["-ss", f"{ss:.3f}"] if ss is not None else []
+    post_input = ["-t", f"{dur:.3f}"] if dur is not None else []
+    movflags = "+faststart" if ss is None else "+frag_keyframe+empty_moov"
+    hdr = bool(info.get("hdr"))
+
+    # === PROFILE 1: 4K-HEVC (Modern 4K TVs / Android TV 10+ / Apple TV) ===
+    if profile == "4K-HEVC":
+        if ss is None and info.get("codec") == "hevc" and info.get("width", 0) >= 2560:
+            print("FAST-PATH [4K-HEVC]: Source is already 4K HEVC -> lossless video remux (-c:v copy)!", flush=True)
+            cmd = [
+                "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
+                "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
+                "-c:v", "copy", "-tag:v", "hvc1",
+                "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+                "-movflags", movflags, str(dst_path),
+            ]
+            res = run(cmd, check=False)
+            if res.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 1_000_000:
+                return
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
+            "-filter_threads", CPU_COUNT, "-filter_complex_threads", CPU_COUNT,
+            *pre_input, "-i", str(src_path), *post_input,
+            "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
+            "-vf", "scale='min(3840,iw)':-2:flags=lanczos",
+            "-c:v", "libx265", "-tag:v", "hvc1",
+            "-preset", "fast", "-crf", "19",
+            "-pix_fmt", "yuv420p10le" if hdr else "yuv420p",
+            "-x265-params", "aq-mode=3:bframes=4",
+            "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+            "-movflags", movflags, str(dst_path),
+        ]
+        run(cmd, check=True)
+        return
+
+    # === PROFILE 2: 4K-H264 (Older TVs / Android 9 TVs / non-HEVC Browsers) ===
+    if profile == "4K-H264":
+        if ss is None and info.get("codec") == "h264" and info.get("pix_fmt") == "yuv420p" and not hdr and info.get("width", 0) >= 2560:
+            print("FAST-PATH [4K-H264]: Source is already 8-bit 4K H.264 SDR -> lossless remux!", flush=True)
+            cmd = [
+                "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
+                "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
+                "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+                "-movflags", movflags, str(dst_path),
+            ]
+            res = run(cmd, check=False)
+            if res.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 1_000_000:
+                return
+        if hdr:
+            vf = (
+                "zscale=w=min(3840\\,iw):h=-2:f=lanczos:t=linear:npl=100,"
+                "format=gbrpf32le,tonemap=tonemap=hable:desat=0:peak=100,"
+                "zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
+            )
+        else:
+            vf = "scale='min(3840,iw)':-2:flags=lanczos,format=yuv420p"
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
+            "-filter_threads", CPU_COUNT, "-filter_complex_threads", CPU_COUNT,
+            *pre_input, "-i", str(src_path), *post_input,
+            "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
+            "-vf", vf,
+            "-c:v", "libx264", "-profile:v", "high", "-level", "5.1",
+            "-preset", "faster", "-crf", "19",
+            "-maxrate", "24M", "-bufsize", "48M",
+            "-x264-params", "aq-mode=3:bframes=4:ref=4",
+            "-g", "72", "-keyint_min", "48",
+            "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+            "-movflags", movflags, str(dst_path),
+        ]
+        res = run(cmd, check=False)
+        if res.returncode != 0 and hdr:
+            cmd[cmd.index("-vf") + 1] = "scale='min(3840,iw)':-2:flags=lanczos,format=yuv420p"
+            run(cmd, check=True)
+        elif res.returncode != 0:
+            sys.exit(res.returncode)
+        return
+
+    # === PROFILE 3: 1080p Reference Master (Universal Best-Quality 1080p) ===
+    can_copy_1080 = (
         ss is None
         and info.get("codec") == "h264"
         and info.get("pix_fmt") == "yuv420p"
-        and not info.get("hdr")
+        and not hdr
         and 0 < info.get("width", 0) <= 1920
         and 0 < info.get("height", 0) <= 1080
         and info.get("level", 41) <= 42
     )
-
-    pre_input = []
-    if ss is not None:
-        pre_input += ["-ss", f"{ss:.3f}"]
-    post_input = []
-    if dur is not None:
-        post_input += ["-t", f"{dur:.3f}"]
-
-    if can_copy_video:
-        print("FAST-PATH: Source is already clean 8-bit H.264 1080p SDR -> lossless video remux (-c:v copy)!", flush=True)
+    if can_copy_1080:
+        print("FAST-PATH [1080p]: Source is already clean 8-bit H.264 1080p SDR -> lossless remux (-c:v copy)!", flush=True)
         cmd = [
-            "ffmpeg", "-hide_banner", "-y", "-nostdin",
-            "-threads", "0",
-            "-i", str(src_path),
-            "-map", "0:v:0",
-            "-map", "0:a?",
-            "-map_metadata", "0",
-            "-sn",
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-ac", "2",
-            "-b:a", "256k",
-            "-movflags", "+faststart",
-            str(dst_path),
+            "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
+            "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
+            "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+            "-movflags", movflags, str(dst_path),
         ]
         res = run(cmd, check=False)
         if res.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 1_000_000:
             return
-        print("Fast-path remux failed, falling back to reference-quality H.264 encode...", flush=True)
 
-    hdr = bool(info.get("hdr"))
     if hdr:
         vf = (
             "zscale=w=min(1920\\,iw):h=-2:f=lanczos:t=linear:npl=100,"
-            "format=gbrpf32le,"
-            "tonemap=tonemap=hable:desat=0:peak=100,"
-            "zscale=p=bt709:t=bt709:m=bt709:r=tv,"
-            "format=yuv420p"
+            "format=gbrpf32le,tonemap=tonemap=hable:desat=0:peak=100,"
+            "zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
         )
     else:
         vf = "scale='min(1920,iw)':-2:flags=lanczos,format=yuv420p"
 
     cmd = [
-        "ffmpeg", "-hide_banner", "-y", "-nostdin",
-        "-threads", "0",
-        "-filter_threads", CPU_COUNT,
-        "-filter_complex_threads", CPU_COUNT,
-        *pre_input,
-        "-i", str(src_path),
-        *post_input,
-        "-map", "0:v:0",
-        "-map", "0:a?",
-        "-map_metadata", "0",
-        "-sn",
+        "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
+        "-filter_threads", CPU_COUNT, "-filter_complex_threads", CPU_COUNT,
+        *pre_input, "-i", str(src_path), *post_input,
+        "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
         "-vf", vf,
-        "-c:v", "libx264",
-        "-profile:v", "high",
-        "-level", "4.1",
-        "-preset", "faster",
-        "-crf", "18",
-        "-maxrate", "14M",
-        "-bufsize", "28M",
+        "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
+        "-preset", "faster", "-crf", "18",
+        "-maxrate", "14M", "-bufsize", "28M",
         "-x264-params", "aq-mode=3:bframes=4:ref=4",
-        "-g", "72",
-        "-keyint_min", "48",
-        "-c:a", "aac",
-        "-ac", "2",
-        "-b:a", "256k",
-        "-movflags", "+faststart" if ss is None else "+frag_keyframe+empty_moov",
-        str(dst_path),
+        "-g", "72", "-keyint_min", "48",
+        "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+        "-movflags", movflags, str(dst_path),
     ]
     res = run(cmd, check=False)
     if res.returncode != 0 and hdr:
-        print("zscale HDR fallback -> lanczos yuv420p...", flush=True)
         cmd[cmd.index("-vf") + 1] = "scale='min(1920,iw)':-2:flags=lanczos,format=yuv420p"
         run(cmd, check=True)
     elif res.returncode != 0:
@@ -284,10 +353,8 @@ def encode_reference_1080p(src_path: pathlib.Path, dst_path: pathlib.Path, ss=No
 def rclone_download(src_remote: str, local_in: pathlib.Path):
     run([
         "rclone", "copyto", src_remote, str(local_in),
-        "--drive-chunk-size", "256M",
-        "--buffer-size", "128M",
-        "--multi-thread-streams", "16",
-        "--transfers", "8",
+        "--drive-chunk-size", "256M", "--buffer-size", "128M",
+        "--multi-thread-streams", "16", "--transfers", "8",
         "--stats=15s", "-v",
     ])
 
@@ -295,13 +362,23 @@ def rclone_download(src_remote: str, local_in: pathlib.Path):
 def rclone_upload(local_out: pathlib.Path, dst_remote: str):
     run([
         "rclone", "copyto", str(local_out), dst_remote,
-        "--drive-chunk-size", "256M",
-        "--buffer-size", "128M",
-        "--tpslimit", "4",
-        "--retries", "5",
-        "--low-level-retries", "10",
+        "--drive-chunk-size", "256M", "--buffer-size", "128M",
+        "--tpslimit", "4", "--retries", "5", "--low-level-retries", "10",
         "--stats=15s", "-v",
     ])
+
+
+def write_summary(title: str, profile: str, size_mb: float, dst_remote: str):
+    sp = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not sp:
+        return
+    try:
+        with open(sp, "a", encoding="utf-8") as f:
+            f.write(f"### 🎬 {title} — `{profile}`\n")
+            f.write(f"- **Output Size:** `{size_mb:.1f} MB`\n")
+            f.write(f"- **Destination:** `{dst_remote}`\n\n")
+    except Exception:
+        pass
 
 
 def process_item(item, chunk_index=None, chunk_total=None, chunk_out_path=None):
@@ -309,6 +386,8 @@ def process_item(item, chunk_index=None, chunk_total=None, chunk_out_path=None):
     root_dir = item["root_dir"]
     rel = item["rel"]
     target_rel = item["target_rel"]
+    profile = item.get("profile", "1080p")
+    title = item.get("title") or pretty_title(rel)
     media_id = item.get("media_id", "")
 
     shutil.rmtree(TMP_DIR, ignore_errors=True)
@@ -317,11 +396,11 @@ def process_item(item, chunk_index=None, chunk_total=None, chunk_out_path=None):
     dst_remote = f"{remote}:{root_dir}/{target_rel}"
     local_in = TMP_DIR / ("input" + pathlib.PurePosixPath(rel).suffix)
 
-    print(f"\n=== Optimizing {src_remote} (chunk {chunk_index}/{chunk_total}) ===", flush=True)
+    print(f"\n=== 🎬 {title} [{profile}] (chunk {chunk_index}/{chunk_total}) ===", flush=True)
     rclone_download(src_remote, local_in)
 
     if chunk_index is not None and chunk_total and chunk_total > 1:
-        if chunk_index == 0:
+        if chunk_index == 0 and profile == "1080p":
             extract_and_upload_subtitles(local_in, media_id)
         info = probe_video_info(local_in)
         total_dur = info.get("duration", 0.0)
@@ -332,20 +411,22 @@ def process_item(item, chunk_index=None, chunk_total=None, chunk_out_path=None):
         dur = seg_len if chunk_index < chunk_total - 1 else (total_dur - ss + 2.0)
         out_p = pathlib.Path(chunk_out_path or (TMP_DIR / f"chunk_{chunk_index:02d}.mp4"))
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        encode_reference_1080p(local_in, out_p, ss=ss, dur=dur)
+        encode_profile(local_in, out_p, profile=profile, ss=ss, dur=dur)
         print(f"DONE CHUNK {chunk_index}: {out_p} ({out_p.stat().st_size / (1024*1024):.1f} MB)", flush=True)
         local_in.unlink(missing_ok=True)
         return
 
     local_out = TMP_DIR / "output.mp4"
-    extract_and_upload_subtitles(local_in, media_id)
-    encode_reference_1080p(local_in, local_out)
+    if profile == "1080p":
+        extract_and_upload_subtitles(local_in, media_id)
+    encode_profile(local_in, local_out, profile=profile)
     local_in.unlink(missing_ok=True)
     size_mb = local_out.stat().st_size / (1024 * 1024)
-    print(f"Encoded Reference 1080p +faststart MP4: {size_mb:.1f} MB -> uploading to {dst_remote}", flush=True)
+    print(f"Encoded {title} [{profile}]: {size_mb:.1f} MB -> uploading to {dst_remote}", flush=True)
     rclone_upload(local_out, dst_remote)
+    write_summary(title, profile, size_mb, dst_remote)
     shutil.rmtree(TMP_DIR, ignore_errors=True)
-    print(f"DONE: {dst_remote}", flush=True)
+    print(f"DONE: {title} [{profile}]", flush=True)
 
 
 def stitch_chunks(item, chunks_dir: pathlib.Path):
@@ -359,18 +440,17 @@ def stitch_chunks(item, chunks_dir: pathlib.Path):
     local_out = TMP_DIR / "stitched.mp4"
     run([
         "ffmpeg", "-hide_banner", "-y", "-nostdin",
-        "-f", "concat", "-safe", "0",
-        "-i", str(concat_txt),
-        "-c", "copy",
-        "-movflags", "+faststart",
-        str(local_out),
+        "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+        "-c", "copy", "-movflags", "+faststart", str(local_out),
     ])
     dst_remote = f"{item['remote']}:{item['root_dir']}/{item['target_rel']}"
     size_mb = local_out.stat().st_size / (1024 * 1024)
-    print(f"Stitched Reference 1080p MP4 ({len(files)} chunks, {size_mb:.1f} MB) -> {dst_remote}", flush=True)
+    title = item.get("title") or pretty_title(item["rel"])
+    profile = item.get("profile", "1080p")
     rclone_upload(local_out, dst_remote)
+    write_summary(title, f"{profile} (Turbo Split)", size_mb, dst_remote)
     shutil.rmtree(TMP_DIR, ignore_errors=True)
-    print(f"DONE STITCH: {dst_remote}", flush=True)
+    print(f"DONE STITCH: {title} [{profile}]", flush=True)
 
 
 def main():

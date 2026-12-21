@@ -14,10 +14,12 @@ concurrency:
 
 jobs:
   pick:
+    name: "🔍 Pick Next Movie"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       has_file: ${{ steps.pick.outputs.has_file }}
+      item_title: ${{ steps.pick.outputs.item_title }}
       item_json: ${{ steps.pick.outputs.item_json }}
       chunk_matrix: ${{ steps.pick.outputs.chunk_matrix }}
     steps:
@@ -47,14 +49,26 @@ jobs:
           gh_out = os.environ["GITHUB_OUTPUT"]
           with open(gh_out, "a") as f:
               if not items:
-                  f.write("has_file=false\nitem_json={}\nchunk_matrix=[]\n")
+                  f.write("has_file=false
+item_title=None
+item_json={}
+chunk_matrix=[]
+")
               else:
-                  f.write("has_file=true\n")
-                  f.write("item_json=" + json.dumps(items[0], separators=(",", ":")) + "\n")
-                  f.write("chunk_matrix=" + json.dumps(list(range(n))) + "\n")
+                  title = items[0].get("title") or items[0].get("name") or "Media"
+                  profile = items[0].get("profile") or "1080p"
+                  f.write("has_file=true
+")
+                  f.write(f"item_title={title} [{profile}]
+")
+                  f.write("item_json=" + json.dumps(items[0], separators=(",", ":")) + "
+")
+                  f.write("chunk_matrix=" + json.dumps(list(range(n))) + "
+")
           EOF
 
   encode_chunk:
+    name: "⚡ ${{ needs.pick.outputs.item_title }} (Part ${{ matrix.chunk }})"
     needs: pick
     if: needs.pick.outputs.has_file == 'true'
     runs-on: ubuntu-latest
@@ -94,6 +108,7 @@ jobs:
           retention-days: 1
 
   stitch_and_sync:
+    name: "🎬 Stitch & Sync: ${{ needs.pick.outputs.item_title }}"
     needs: [pick, encode_chunk]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -110,7 +125,8 @@ jobs:
           mkdir -p ~/.config/rclone
           echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
-      - uses: actions/download-artifact@v4
+      - name: Download chunks
+        uses: actions/download-artifact@v4
         with:
           path: /tmp/all_chunks
       - name: Stitch chunks losslessly & upload to Drive

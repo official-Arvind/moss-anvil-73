@@ -1,10 +1,10 @@
-name: Optimize Media to Reference 1080p MP4 (16x Parallel)
+name: Optimize Media — Dual 4K (HEVC + H.264) & 1080p (16x Parallel)
 
 on:
   workflow_dispatch:
     inputs:
       max_files:
-        description: 'Max videos to optimize in parallel (up to 20)'
+        description: 'Max parallel jobs (up to 20)'
         required: false
         default: '16'
 
@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   discover:
+    name: Discover Pending 4K & 1080p Movies
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -32,7 +33,7 @@ jobs:
           mkdir -p ~/.config/rclone
           echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
-      - name: Discover unoptimized videos
+      - name: Discover unoptimized 4K & 1080p targets
         id: scan
         env:
           MAX_FILES: ${{ github.event.inputs.max_files || '16' }}
@@ -48,6 +49,7 @@ jobs:
           fi
 
   optimize:
+    name: "🎬 ${{ matrix.item.title }} [${{ matrix.item.profile }}]"
     needs: discover
     if: needs.discover.outputs.has_files == 'true'
     runs-on: ubuntu-latest
@@ -70,7 +72,7 @@ jobs:
           mkdir -p ~/.config/rclone
           echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
-      - name: Optimize ${{ matrix.item.name }} & extract subtitles
+      - name: Encode ${{ matrix.item.title }} [${{ matrix.item.profile }}]
         env:
           ITEM_JSON: ${{ toJson(matrix.item) }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
@@ -78,6 +80,7 @@ jobs:
         run: python3 scripts/optimize_media.py --single "$ITEM_JSON"
 
   resync:
+    name: Sync Optimized Tiers to Cloudflare D1
     needs: optimize
     if: always() && needs.optimize.result == 'success'
     runs-on: ubuntu-latest

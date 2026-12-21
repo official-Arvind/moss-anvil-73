@@ -1,5 +1,7 @@
 package com.jcinema
 
+import android.media.MediaCodecList
+import android.os.Build
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -21,6 +23,10 @@ data class JCItem(
     @JsonProperty("file_path") val filePath: String = "",
     @JsonProperty("gdrive_file_id") val gdriveFileId: String = "",
     @JsonProperty("opt_file_id") val optFileId: String = "",
+    @JsonProperty("uhd_h264_file_id") val uhdH264FileId: String = "",
+    @JsonProperty("uhd_h264_size") val uhdH264Size: Long = 0L,
+    @JsonProperty("uhd_hevc_file_id") val uhdHevcFileId: String = "",
+    @JsonProperty("uhd_hevc_size") val uhdHevcSize: Long = 0L,
     @JsonProperty("poster") val poster: String = "",
     @JsonProperty("backdrop") val backdrop: String = "",
     @JsonProperty("overview") val overview: String = "",
@@ -42,6 +48,29 @@ class JCinemaProvider : MainAPI() {
     override val mainPage = mainPageOf(
         "all" to "J Cinema",
     )
+
+    private fun isHardwareCodecName(codecName: String): Boolean {
+        val n = codecName.lowercase()
+        return !n.startsWith("omx.google.") && !n.startsWith("c2.android.") && !n.contains("sw.")
+    }
+
+    private fun deviceSupportsHardwareCodec(mime: String, require4k: Boolean): Boolean = runCatching {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        list.codecInfos.any { info ->
+            if (info.isEncoder) return@any false
+            if (!isHardwareCodecName(info.name)) return@any false
+            if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@any false
+            if (!require4k) return@any true
+            val caps = info.getCapabilitiesForType(mime)?.videoCapabilities
+            caps?.isSizeSupported(3840, 2160) == true
+        }
+    }.getOrDefault(false)
+
+    private fun preferHevc4k(): Boolean {
+        // Older Android 9 and below TVs (e.g. RTD2841) run H.264 4K more reliably unless 4K HEVC hardware is confirmed on Android 10+
+        if (Build.VERSION.SDK_INT < 29) return false
+        return deviceSupportsHardwareCodec("video/hevc", require4k = true)
+    }
 
     private fun parseGenres(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -91,7 +120,6 @@ class JCinemaProvider : MainAPI() {
             lists.add(HomePageList("TV Series", seriesMap.map { (name, eps) -> toSeriesCard(name, eps) }))
         }
 
-        // Dynamic rows for EVERY tag/genre present in the catalog (Bollywood, Hollywood, Anime, Cartoon, Action, Sci-Fi, NSFW, etc.)
         val tagBuckets = linkedMapOf<String, MutableList<SearchResponse>>()
         val priorityTags = listOf("Bollywood", "Hollywood", "Cartoon", "Anime", "Action", "Sci-Fi", "Drama", "Thriller", "Comedy", "NSFW")
         for (m in movies) {
@@ -206,16 +234,55 @@ class JCinemaProvider : MainAPI() {
 
         val fp = item.filePath
         val isAv1 = fp.contains(".av1.", ignoreCase = true) || fp.contains("av1-", ignoreCase = true) || fp.contains(" av1 ", ignoreCase = true)
-        val is4k = fp.contains("2160", ignoreCase = true) || fp.contains("4k", ignoreCase = true) || fp.contains("uhd", ignoreCase = true)
+        val has4kHevc = item.uhdHevcFileId.isNotBlank()
+        val has4kH264 = item.uhdH264FileId.isNotBlank()
+        val is4kSource = fp.contains("2160", ignoreCase = true) || fp.contains("4k", ignoreCase = true) || fp.contains("uhd", ignoreCase = true) || has4kHevc || has4kH264
         val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
 
-        // If original is AV1 (unsupported on older Android TV hardware) and a TV-compatible H.264 opt exists, prefer H.264 first.
-        // Otherwise ALWAYS emit Original / 4K Master FIRST with highest quality so CloudStream plays 4K / best quality by default.
-        if (isAv1 && item.optFileId.isNotBlank()) {
+        val useHevc4k = preferHevc4k()
+        val supportsAv1 = deviceSupportsHardwareCodec("video/av01", require4k = false)
+        var emitted = false
+
+        // 1) Emit ONLY ONE 4K stream matched directly to this TV's hardware decoder
+        if (has4kHevc || has4kH264) {
+            val pickHevc = (useHevc4k && has4kHevc) || !has4kH264
+            val variant = if (pickHevc) "4k_hevc" else "4k_h264"
+            val label = if (pickHevc) "J Cinema • 4K Ultra HD (HEVC)" else "J Cinema • 4K Ultra HD (H.264)"
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "J Cinema • 1080p H.264 (TV Compatible)",
+                    name = label,
+                    url = "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1",
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.quality = Qualities.P2160.value
+                    this.referer = mainUrl
+                    this.headers = hdrs
+                }
+            )
+            emitted = true
+        } else if (is4kSource && item.gdriveFileId.isNotBlank() && (!isAv1 || supportsAv1 || item.optFileId.isBlank())) {
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = "J Cinema • 4K Original Master",
+                    url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.quality = Qualities.P2160.value
+                    this.referer = mainUrl
+                    this.headers = hdrs
+                }
+            )
+            emitted = true
+        }
+
+        // 2) Emit ONLY ONE best-quality 1080p stream
+        if (item.optFileId.isNotBlank()) {
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = "J Cinema • 1080p Reference MP4",
                     url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
@@ -224,50 +291,23 @@ class JCinemaProvider : MainAPI() {
                     this.headers = hdrs
                 }
             )
-            if (item.gdriveFileId.isNotBlank()) {
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "J Cinema • Original AV1 Source",
-                        url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.quality = Qualities.P720.value
-                        this.referer = mainUrl
-                        this.headers = hdrs
-                    }
-                )
-            }
-        } else {
-            if (item.gdriveFileId.isNotBlank()) {
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = if (is4k) "J Cinema • 4K Original Master" else "J Cinema • Original Master",
-                        url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.quality = if (is4k) Qualities.P2160.value else Qualities.P1080.value
-                        this.referer = mainUrl
-                        this.headers = hdrs
-                    }
-                )
-            }
-            if (item.optFileId.isNotBlank()) {
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "J Cinema • 1080p Fast Fallback",
-                        url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.quality = if (is4k) Qualities.P1080.value else Qualities.P720.value
-                        this.referer = mainUrl
-                        this.headers = hdrs
-                    }
-                )
-            }
+            emitted = true
+        } else if (!is4kSource && item.gdriveFileId.isNotBlank()) {
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = "J Cinema • Original Master",
+                    url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.quality = Qualities.P1080.value
+                    this.referer = mainUrl
+                    this.headers = hdrs
+                }
+            )
+            emitted = true
         }
-        return item.optFileId.isNotBlank() || item.gdriveFileId.isNotBlank()
+
+        return emitted
     }
 }

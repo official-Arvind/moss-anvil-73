@@ -232,7 +232,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
                 "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
                 "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
                 "-c:v", "copy", "-tag:v", "hvc1",
-                "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+                "-c:a", "aac", "-ac", "2", "-b:a", "320k",
                 "-movflags", movflags, str(dst_path),
             ]
             res = run(cmd, check=False)
@@ -245,10 +245,10 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
             "-vf", "scale='min(3840,iw)':-2:flags=lanczos",
             "-c:v", "libx265", "-tag:v", "hvc1",
-            "-preset", "fast", "-crf", "19",
+            "-preset", "fast", "-crf", "17",
             "-pix_fmt", "yuv420p10le" if hdr else "yuv420p",
             "-x265-params", "aq-mode=3:bframes=4",
-            "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+            "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
         ]
         run(cmd, check=True)
@@ -261,7 +261,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             cmd = [
                 "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
                 "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
-                "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+                "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "320k",
                 "-movflags", movflags, str(dst_path),
             ]
             res = run(cmd, check=False)
@@ -282,11 +282,11 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
             "-vf", vf,
             "-c:v", "libx264", "-profile:v", "high", "-level", "5.1",
-            "-preset", "faster", "-crf", "19",
-            "-maxrate", "24M", "-bufsize", "48M",
+            "-preset", "medium", "-crf", "17",
+            "-maxrate", "35M", "-bufsize", "70M",
             "-x264-params", "aq-mode=3:bframes=4:ref=4",
             "-g", "72", "-keyint_min", "48",
-            "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+            "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
         ]
         res = run(cmd, check=False)
@@ -297,7 +297,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             sys.exit(res.returncode)
         return
 
-    # === PROFILE 3: 1080p Reference Master (Universal Best-Quality 1080p) ===
+    # === PROFILE 3: 1080p Full HD (Best Quality) (Universal Best-Quality 1080p) ===
     can_copy_1080 = (
         ss is None
         and info.get("codec") == "h264"
@@ -312,7 +312,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         cmd = [
             "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
             "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
-            "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+            "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
         ]
         res = run(cmd, check=False)
@@ -335,11 +335,11 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
         "-vf", vf,
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
-        "-preset", "faster", "-crf", "18",
-        "-maxrate", "14M", "-bufsize", "28M",
+        "-preset", "medium", "-crf", "16",
+        "-maxrate", "22M", "-bufsize", "44M",
         "-x264-params", "aq-mode=3:bframes=4:ref=4",
         "-g", "72", "-keyint_min", "48",
-        "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+        "-c:a", "aac", "-ac", "2", "-b:a", "320k",
         "-movflags", movflags, str(dst_path),
     ]
     res = run(cmd, check=False)

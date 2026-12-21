@@ -282,7 +282,7 @@ class JCinemaProvider : MainAPI() {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "J Cinema • 1080p Reference MP4",
+                    name = "J Cinema • 1080p Full HD (Best Quality)",
                     url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {

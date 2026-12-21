@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 import tarfile
 import zipfile
+from live_logger import LiveLogShipper
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "official-Arvind/cinema-nas-worker")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
@@ -38,6 +39,7 @@ RCLONE_RE = re.compile(
 class ProgressReporter:
     def __init__(self, target: str, total_items: int):
         self.last_push = 0.0
+        self.shipper = LiveLogShipper(job_name="transfer", movie_title="")
         self.state = {
             "run_id": RUN_ID,
             "status": "running",
@@ -62,6 +64,15 @@ class ProgressReporter:
             return
         self.last_push = now
         self.state["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.shipper.update(
+            force=force,
+            movie_title=self.state.get("filename") or "",
+            status=self.state.get("status", "running"),
+            phase=self.state.get("phase", ""),
+            percent=self.state.get("percent", 0.0),
+            speed=self.state.get("speed", ""),
+            eta=self.state.get("eta", ""),
+        )
         if not TOKEN or REPO != "official-Arvind/cinema-nas-worker":
             return
         try:
@@ -250,8 +261,7 @@ def guess_name(url: str, custom_name: str) -> str:
     return base if base else url[:60]
 
 
-def run_streamed(cmd, on_line):
-    is_public = (REPO != "official-Arvind/cinema-nas-worker")
+def run_streamed(cmd, on_line, shipper=None):
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -260,19 +270,14 @@ def run_streamed(cmd, on_line):
         bufsize=1,
         errors="replace",
     )
-    last_pub_log = 0.0
     for line in proc.stdout:
-        if not is_public:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-        else:
-            # Redact raw URLs/filenames on public runner; emit only safe % progress every 10s
-            m = re.search(r"\((\d+%?)\).*?DL:([^\s\]]+)", line)
-            now = time.time()
-            if m and (now - last_pub_log) >= 10.0:
-                last_pub_log = now
-                print(f"[download] {m.group(1)} @ {m.group(2)}", flush=True)
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        if shipper is not None:
+            shipper.log(line)
         on_line(line)
+    if shipper is not None:
+        shipper.flush()
     return proc.wait()
 
 
@@ -322,7 +327,12 @@ def main():
 
     for idx, (url, custom_name) in enumerate(items, 1):
         fname_hint = guess_name(url, custom_name)
-        print(f"\n=== Transfer item [{idx}/{len(items)}] ===", flush=True)
+        print(f"\n=== Transfer [{idx}/{len(items)}]: {fname_hint} ===", flush=True)
+        print(f"[source] URL: {url}", flush=True)
+        print(f"[target] Dest: {dest_dir}", flush=True)
+        rep.shipper.set_movie(fname_hint)
+        rep.shipper.log(f"=== Transfer [{idx}/{len(items)}]: {fname_hint} ===", force=True)
+        rep.shipper.log(f"[source] {url}")
         item_dir = os.path.join(work_root, f"item_{idx}")
         shutil.rmtree(item_dir, ignore_errors=True)
         os.makedirs(item_dir, exist_ok=True)
@@ -361,6 +371,9 @@ def main():
                 effective_out = f"video_{idx}_{int(time.time())}.mkv"
         if effective_out:
             fname_hint = effective_out
+            print(f"[filename] Resolved: {fname_hint}", flush=True)
+            rep.shipper.set_movie(fname_hint)
+            rep.shipper.log(f"[filename] {fname_hint}", force=True)
             aria.extend(["-o", effective_out])
 
         def on_aria(line):
@@ -376,7 +389,7 @@ def main():
                     message=f"Downloading {fname_hint}",
                 )
 
-        rc = run_streamed(aria, on_aria)
+        rc = run_streamed(aria, on_aria, rep.shipper)
         if rc != 0:
             print(f"[download] aria2c -x16 failed (rc={rc}); retrying single-connection...", flush=True)
             shutil.rmtree(item_dir, ignore_errors=True)
@@ -397,7 +410,7 @@ def main():
             ]
             if effective_out:
                 aria_single.extend(["-o", effective_out])
-            rc = run_streamed(aria_single, on_aria)
+            rc = run_streamed(aria_single, on_aria, rep.shipper)
 
         if rc != 0:
             print(f"[download] aria2c single failed (rc={rc}); trying curl fallback...", flush=True)
@@ -421,7 +434,10 @@ def main():
                 print(f"[download] curl fallback succeeded (HTTP {http_code})", flush=True)
                 rc = 0
             else:
-                print(f"[FAIL] Download failed after all fallbacks (curl rc={curl_proc.returncode}, HTTP {http_code})", flush=True)
+                err_detail = (curl_proc.stderr or "").strip()[:300]
+                msg_f = f"[FAIL] Download failed for {fname_hint} (curl rc={curl_proc.returncode}, HTTP {http_code}): {err_detail}"
+                print(msg_f, flush=True)
+                rep.shipper.log(msg_f, force=True)
                 rc = curl_proc.returncode or 1
 
         if rc != 0:
@@ -479,7 +495,8 @@ def main():
                             streamed_zip_done = True
                             ok += 1
                         except Exception as e:
-                            print(f"[FAIL] Streamed ZIP extract/upload error: {type(e).__name__}", flush=True)
+                            print(f"[FAIL] Streamed ZIP extract/upload error for {fname}: {type(e).__name__}: {e}", flush=True)
+                            rep.shipper.log(f"[FAIL] ZIP error ({fname}): {type(e).__name__}: {e}", force=True)
                             fail += 1
                             rep.push(force=True, phase="failed", message=f"ZIP transfer failed: {e}")
                             streamed_zip_done = True

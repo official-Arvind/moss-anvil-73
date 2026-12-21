@@ -77,6 +77,7 @@ jobs:
           ITEM_JSON: ${{ toJson(matrix.item) }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
           CINEMA_API_BASE: https://hub.rojgardirect.com
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: python3 scripts/optimize_media.py --single "$ITEM_JSON"
 
   resync:
@@ -102,4 +103,5 @@ jobs:
         env:
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
           CINEMA_API_BASE: https://hub.rojgardirect.com
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: python3 scripts/sync_catalog.py

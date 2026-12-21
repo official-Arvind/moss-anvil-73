@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from live_logger import LiveLogShipper
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi"}
 SCAN_DIRS = ("J Cinema/Movies", "J Cinema/Shows")
@@ -33,15 +34,32 @@ SIBLING_RE = re.compile(r"\s*-\s*(1080p|4K-H264|4K-HEVC)$", re.IGNORECASE)
 IS_4K_RE = re.compile(r"(2160p|\b4k\b|\buhd\b)", re.IGNORECASE)
 
 
+_SHIPPER = None
+
+
 def run(cmd, check=True, capture=False):
-    print("+", " ".join(cmd), flush=True)
-    return subprocess.run(
-        cmd,
-        check=check,
-        text=True,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.STDOUT if capture else None,
-    )
+    cmd_line = "+ " + " ".join(str(x) for x in cmd)
+    print(cmd_line, flush=True)
+    if capture or _SHIPPER is None:
+        return subprocess.run(
+            cmd,
+            check=check,
+            text=True,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.STDOUT if capture else None,
+        )
+    _SHIPPER.log(cmd_line, force=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace")
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        _SHIPPER.log(line)
+    _SHIPPER.flush()
+    rc = proc.wait()
+    if check and rc != 0:
+        _SHIPPER.update(force=True, status="failed", phase=f"exit {rc}")
+        raise subprocess.CalledProcessError(rc, cmd)
+    return subprocess.CompletedProcess(cmd, rc)
 
 
 def make_id(key: str) -> str:
@@ -389,6 +407,10 @@ def process_item(item, chunk_index=None, chunk_total=None, chunk_out_path=None):
     profile = item.get("profile", "1080p")
     title = item.get("title") or pretty_title(rel)
     media_id = item.get("media_id", "")
+    global _SHIPPER
+    _SHIPPER = LiveLogShipper(job_name=f"🎬 {title} [{profile}]", movie_title=f"{title} [{profile}]")
+    _SHIPPER.update(force=True, status="running", phase="starting")
+    _SHIPPER.log(f"Starting 🎬 {title} [{profile}] — {rel}", force=True)
 
     shutil.rmtree(TMP_DIR, ignore_errors=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)

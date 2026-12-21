@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       has_file: ${{ steps.pick.outputs.has_file }}
-      item_title: ${{ steps.pick.outputs.item_title }}
       item_json: ${{ steps.pick.outputs.item_json }}
       chunk_matrix: ${{ steps.pick.outputs.chunk_matrix }}
     steps:
@@ -50,25 +49,23 @@ jobs:
           with open(gh_out, "a") as f:
               if not items:
                   f.write("has_file=false
-item_title=None
 item_json={}
 chunk_matrix=[]
 ")
               else:
                   title = items[0].get("title") or items[0].get("name") or "Media"
                   profile = items[0].get("profile") or "1080p"
+                  label = f"{title} [{profile}]"
                   f.write("has_file=true
-")
-                  f.write(f"item_title={title} [{profile}]
 ")
                   f.write("item_json=" + json.dumps(items[0], separators=(",", ":")) + "
 ")
-                  f.write("chunk_matrix=" + json.dumps(list(range(n))) + "
+                  f.write("chunk_matrix=" + json.dumps([{"chunk": i, "title": label} for i in range(n)], separators=(",", ":")) + "
 ")
           EOF
 
   encode_chunk:
-    name: "⚡ ${{ needs.pick.outputs.item_title }} (Part ${{ matrix.chunk }})"
+    name: "⚡ ${{ matrix.part.title }} (Part ${{ matrix.part.chunk }})"
     needs: pick
     if: needs.pick.outputs.has_file == 'true'
     runs-on: ubuntu-latest
@@ -77,7 +74,7 @@ chunk_matrix=[]
       fail-fast: true
       max-parallel: 8
       matrix:
-        chunk: ${{ fromJson(needs.pick.outputs.chunk_matrix) }}
+        part: ${{ fromJson(needs.pick.outputs.chunk_matrix) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install ffmpeg & rclone
@@ -91,7 +88,7 @@ chunk_matrix=[]
           mkdir -p ~/.config/rclone
           echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
-      - name: Encode parallel chunk ${{ matrix.chunk }}
+      - name: Encode parallel chunk ${{ matrix.part.chunk }}
         env:
           ITEM_JSON: ${{ needs.pick.outputs.item_json }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
@@ -99,16 +96,16 @@ chunk_matrix=[]
           CHUNKS: ${{ github.event.inputs.chunks || '4' }}
         run: |
           mkdir -p /tmp/chunks_out
-          printf -v CID "%02d" "${{ matrix.chunk }}"
-          python3 scripts/optimize_media.py --single "$ITEM_JSON" --chunk-index "${{ matrix.chunk }}" --chunk-total "$CHUNKS" --chunk-out "/tmp/chunks_out/chunk_${CID}.mp4"
+          printf -v CID "%02d" "${{ matrix.part.chunk }}"
+          python3 scripts/optimize_media.py --single "$ITEM_JSON" --chunk-index "${{ matrix.part.chunk }}" --chunk-total "$CHUNKS" --chunk-out "/tmp/chunks_out/chunk_${CID}.mp4"
       - uses: actions/upload-artifact@v4
         with:
-          name: chunk-${{ matrix.chunk }}
+          name: chunk-${{ matrix.part.chunk }}
           path: /tmp/chunks_out/chunk_*.mp4
           retention-days: 1
 
   stitch_and_sync:
-    name: "🎬 Stitch & Sync: ${{ needs.pick.outputs.item_title }}"
+    name: "🎬 Stitch Chunks & Sync Catalog"
     needs: [pick, encode_chunk]
     runs-on: ubuntu-latest
     timeout-minutes: 30

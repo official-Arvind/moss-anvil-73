@@ -1,6 +1,8 @@
 name: Sync Cinema Catalog to Cloudflare D1
 
 on:
+  schedule:
+    - cron: '0 */12 * * *'
   workflow_dispatch:
 
 concurrency:

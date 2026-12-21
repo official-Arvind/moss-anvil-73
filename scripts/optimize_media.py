@@ -263,7 +263,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
             "-vf", "scale='min(3840,iw)':-2:flags=lanczos",
             "-c:v", "libx265", "-tag:v", "hvc1",
-            "-preset", "fast", "-crf", "17",
+            "-preset", "veryfast", "-crf", "17",
             "-pix_fmt", "yuv420p10le" if hdr else "yuv420p",
             "-x265-params", "aq-mode=3:bframes=4",
             "-c:a", "aac", "-ac", "2", "-b:a", "320k",
@@ -300,7 +300,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
             "-vf", vf,
             "-c:v", "libx264", "-profile:v", "high", "-level", "5.1",
-            "-preset", "medium", "-crf", "17",
+            "-preset", "faster", "-crf", "17",
             "-maxrate", "35M", "-bufsize", "70M",
             "-x264-params", "aq-mode=3:bframes=4:ref=4",
             "-g", "72", "-keyint_min", "48",
@@ -380,8 +380,9 @@ def rclone_download(src_remote: str, local_in: pathlib.Path):
 def rclone_upload(local_out: pathlib.Path, dst_remote: str):
     run([
         "rclone", "copyto", str(local_out), dst_remote,
-        "--drive-chunk-size", "256M", "--buffer-size", "128M",
-        "--tpslimit", "4", "--retries", "5", "--low-level-retries", "10",
+        "--drive-chunk-size", "64M", "--buffer-size", "64M",
+        "--tpslimit", "2", "--tpslimit-burst", "2",
+        "--retries", "8", "--low-level-retries", "15", "--retries-sleep", "15s",
         "--stats=15s", "-v",
     ])
 

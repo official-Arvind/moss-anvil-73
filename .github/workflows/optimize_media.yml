@@ -53,7 +53,7 @@ jobs:
     needs: discover
     if: needs.discover.outputs.has_files == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       max-parallel: 16

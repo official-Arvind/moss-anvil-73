@@ -326,6 +326,7 @@ def main():
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
     for idx, (url, custom_name) in enumerate(items, 1):
+        url = url.replace("[", "%5B").replace("]", "%5D").replace(" ", "%20")
         fname_hint = guess_name(url, custom_name)
         print(f"\n=== Transfer [{idx}/{len(items)}]: {fname_hint} ===", flush=True)
         print(f"[source] URL: {url}", flush=True)
@@ -419,7 +420,7 @@ def main():
             curl_out = os.path.join(item_dir, effective_out or f"file_{idx}_{int(time.time())}.bin")
             curl_proc = subprocess.run(
                 [
-                    "curl", "-sS", "-f", "-L",
+                    "curl", "-g", "-sS", "-f", "-L",
                     "--retry", "3", "--retry-delay", "2",
                     "-A", ua,
                     "-w", "%{http_code}",

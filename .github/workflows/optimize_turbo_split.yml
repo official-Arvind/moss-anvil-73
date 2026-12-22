@@ -77,6 +77,10 @@ chunk_matrix=[]
         part: ${{ fromJson(needs.pick.outputs.chunk_matrix) }}
     steps:
       - uses: actions/checkout@v4
+      - name: Maximize Runner Disk Space (~50GB+ free)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules || true
+          df -h /
       - name: Install ffmpeg & rclone
         run: |
           sudo apt-get update -qq
@@ -111,6 +115,10 @@ chunk_matrix=[]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Maximize Runner Disk Space (~50GB+ free)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules || true
+          df -h /
       - name: Install ffmpeg & rclone
         run: |
           sudo apt-get update -qq

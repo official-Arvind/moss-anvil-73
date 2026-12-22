@@ -41,14 +41,14 @@ class LiveLogShipper:
             self.buf.append(f"[{ts}] {clean}")
             if len(self.buf) > 120:
                 self.buf = self.buf[-120:]
-        if force or (time.time() - self.last_flush) >= 2.5:
+        if force or (time.time() - self.last_flush) >= 10.0:
             self.flush()
 
     def update(self, force: bool = False, **kwargs):
         if "movie_title" in kwargs and kwargs["movie_title"]:
             self.movie_title = str(kwargs.pop("movie_title")).strip()[:140]
         self.meta.update(kwargs)
-        if force or (time.time() - self.last_flush) >= 2.5:
+        if force or (time.time() - self.last_flush) >= 10.0:
             self.flush()
 
     def flush(self):

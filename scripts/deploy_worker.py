@@ -180,7 +180,8 @@ def main():
     if not res.get("success"):
         print("Deploy FAILED:", json.dumps(res, indent=2), file=sys.stderr)
         sys.exit(1)
-    upload_frontend_assets(cfg)
+    if os.environ.get("SKIP_KV_ASSETS") != "1":
+        upload_frontend_assets(cfg)
     print(f"Deployed {WORKER_NAME} successfully (etag={res['result'].get('etag', 'n/a')})")
 
     if args.bind_domain:

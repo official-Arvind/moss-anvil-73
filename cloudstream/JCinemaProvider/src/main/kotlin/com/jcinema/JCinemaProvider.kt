@@ -239,29 +239,47 @@ class JCinemaProvider : MainAPI() {
         val is4kSource = fp.contains("2160", ignoreCase = true) || fp.contains("4k", ignoreCase = true) || fp.contains("uhd", ignoreCase = true) || has4kHevc || has4kH264
         val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
 
-        val useHevc4k = preferHevc4k()
+        // Check ACTUAL live hardware 4K decode support on this TV/device!
+        // On 1080p-max TVs (e.g. TCL 32S6500S Realtek RTD2841), BOTH supports4kHevc and supports4kH264 are FALSE,
+        // so we NEVER emit 4K links that crash ExoPlayer with NO_EXCEEDS_CAPABILITIES (4003).
+        val supports4kHevc = deviceSupportsHardwareCodec("video/hevc", require4k = true)
+        val supports4kH264 = deviceSupportsHardwareCodec("video/avc", require4k = true)
         val supportsAv1 = deviceSupportsHardwareCodec("video/av01", require4k = false)
+        val canDecodeAny4k = supports4kHevc || supports4kH264
         var emitted = false
 
-        // 1) Emit ONLY ONE 4K stream matched directly to this TV's hardware decoder
-        if (has4kHevc || has4kH264) {
-            val pickHevc = (useHevc4k && has4kHevc) || !has4kH264
-            val variant = if (pickHevc) "4k_hevc" else "4k_h264"
-            val label = if (pickHevc) "J Cinema • 4K Ultra HD (HEVC)" else "J Cinema • 4K Ultra HD (H.264)"
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = label,
-                    url = "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1",
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.quality = Qualities.P2160.value
-                    this.referer = mainUrl
-                    this.headers = hdrs
-                }
-            )
-            emitted = true
-        } else if (is4kSource && item.gdriveFileId.isNotBlank() && (!isAv1 || supportsAv1 || item.optFileId.isBlank())) {
+        // 1) Emit ONLY ONE 4K stream — and ONLY if this TV's hardware decoder genuinely supports 3840x2160!
+        if (canDecodeAny4k && (has4kHevc || has4kH264)) {
+            if (supports4kHevc && has4kHevc) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "J Cinema • 4K Ultra HD (HEVC)",
+                        url = "$mainUrl/stream/${item.id}?variant=4k_hevc&fullrange=1",
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.quality = Qualities.P2160.value
+                        this.referer = mainUrl
+                        this.headers = hdrs
+                    }
+                )
+                emitted = true
+            } else if (supports4kH264 && has4kH264) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "J Cinema • 4K Ultra HD (H.264)",
+                        url = "$mainUrl/stream/${item.id}?variant=4k_h264&fullrange=1",
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.quality = Qualities.P2160.value
+                        this.referer = mainUrl
+                        this.headers = hdrs
+                    }
+                )
+                emitted = true
+            }
+        } else if (canDecodeAny4k && is4kSource && item.gdriveFileId.isNotBlank() && (!isAv1 || supportsAv1)) {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
@@ -277,7 +295,7 @@ class JCinemaProvider : MainAPI() {
             emitted = true
         }
 
-        // 2) Emit ONLY ONE best-quality 1080p stream
+        // 2) Emit ONLY ONE best-quality 1080p stream (always works on 1080p & 4K TVs alike)
         if (item.optFileId.isNotBlank()) {
             callback.invoke(
                 newExtractorLink(
@@ -292,15 +310,16 @@ class JCinemaProvider : MainAPI() {
                 }
             )
             emitted = true
-        } else if (!is4kSource && item.gdriveFileId.isNotBlank()) {
+        } else if (item.gdriveFileId.isNotBlank() && !emitted) {
+            // Fallback to original only when no compatible 1080p/4K copy exists yet
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "J Cinema • Original Master",
+                    name = if (is4kSource) "J Cinema • 4K Original (Optimising 1080p...)" else "J Cinema • Original Master",
                     url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
-                    this.quality = Qualities.P1080.value
+                    this.quality = if (is4kSource) Qualities.P2160.value else Qualities.P1080.value
                     this.referer = mainUrl
                     this.headers = hdrs
                 }

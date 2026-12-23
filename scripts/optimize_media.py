@@ -288,7 +288,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         if hdr:
             vf = (
                 "zscale=w=min(3840\\,iw):h=-2:f=lanczos:t=linear:npl=100,"
-                "format=gbrpf32le,tonemap=tonemap=hable:desat=0:peak=100,"
+                "format=gbrpf32le,tonemap=tonemap=mobius:desat=0,"
                 "zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
             )
         else:
@@ -302,8 +302,8 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-c:v", "libx264", "-profile:v", "high", "-level", "5.1",
             "-preset", "faster", "-crf", "17",
             "-maxrate", "35M", "-bufsize", "70M",
-            "-x264-params", "aq-mode=3:bframes=4:ref=4",
-            "-g", "72", "-keyint_min", "48",
+            "-x264-params", "aq-mode=3:bframes=2:ref=3",
+            "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
             "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
         ]
@@ -340,7 +340,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
     if hdr:
         vf = (
             "zscale=w=min(1920\\,iw):h=-2:f=lanczos:t=linear:npl=100,"
-            "format=gbrpf32le,tonemap=tonemap=hable:desat=0:peak=100,"
+            "format=gbrpf32le,tonemap=tonemap=mobius:desat=0,"
             "zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
         )
     else:
@@ -355,8 +355,8 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
         "-preset", "medium", "-crf", "16",
         "-maxrate", "22M", "-bufsize", "44M",
-        "-x264-params", "aq-mode=3:bframes=4:ref=4",
-        "-g", "72", "-keyint_min", "48",
+        "-x264-params", "aq-mode=3:bframes=2:ref=3",
+        "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
         "-c:a", "aac", "-ac", "2", "-b:a", "320k",
         "-movflags", movflags, str(dst_path),
     ]

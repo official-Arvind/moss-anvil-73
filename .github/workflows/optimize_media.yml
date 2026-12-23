@@ -1,4 +1,4 @@
-name: Optimize Media — Dual 4K (HEVC + H.264) & 1080p (16x Parallel)
+name: Optimize Media — Dual 4K (HEVC + H.264) & 1080p (20x Parallel)
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       max_files:
         description: 'Max parallel jobs (up to 20)'
         required: false
-        default: '16'
+        default: '20'
 
 concurrency:
   group: optimize-media
@@ -36,7 +36,7 @@ jobs:
       - name: Discover unoptimized 4K & 1080p targets
         id: scan
         env:
-          MAX_FILES: ${{ github.event.inputs.max_files || '16' }}
+          MAX_FILES: ${{ github.event.inputs.max_files || '20' }}
         run: |
           MATRIX=$(python3 scripts/optimize_media.py --discover)
           echo "Pending matrix: $MATRIX"
@@ -56,7 +56,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 16
+      max-parallel: 20
       matrix:
         item: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
@@ -86,8 +86,8 @@ jobs:
 
   resync:
     name: Sync Optimized Tiers to Cloudflare D1
-    needs: optimize
-    if: always() && needs.optimize.result == 'success'
+    needs: [discover, optimize]
+    if: always() && needs.discover.outputs.has_files == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

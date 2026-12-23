@@ -21,10 +21,11 @@ import subprocess
 import sys
 import urllib.request
 from live_logger import LiveLogShipper
+from gdrive_resumable import GDriveClient, load_rclone_drive_section
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi"}
 SCAN_DIRS = ("J Cinema/Movies", "J Cinema/Shows")
-MAX_FILES = int(os.environ.get("MAX_FILES", "16"))
+MAX_FILES = int(os.environ.get("MAX_FILES", "20"))
 API_BASE = os.environ.get("CINEMA_API_BASE", "https://hub.rojgardirect.com").rstrip("/")
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
 TMP_DIR = pathlib.Path("/tmp/nas_opt")
@@ -353,7 +354,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
         "-vf", vf,
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
-        "-preset", "medium", "-crf", "16",
+        "-preset", "faster", "-crf", "16",
         "-maxrate", "22M", "-bufsize", "44M",
         "-x264-params", "aq-mode=3:bframes=2:ref=3",
         "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
@@ -378,6 +379,37 @@ def rclone_download(src_remote: str, local_in: pathlib.Path):
 
 
 def rclone_upload(local_out: pathlib.Path, dst_remote: str):
+    if ":" in dst_remote:
+        remote_name, full_rel = dst_remote.split(":", 1)
+        creds = load_rclone_drive_section(remote_name)
+        if creds:
+            p = pathlib.PurePosixPath(full_rel.lstrip("/"))
+            folder_path = "" if str(p.parent) == "." else str(p.parent)
+            file_name = p.name
+            msg = f"Uploading via resumable Drive v3 API -> {remote_name}:{folder_path}/{file_name}"
+            print(msg, flush=True)
+            if _SHIPPER is not None:
+                _SHIPPER.update(force=True, phase="uploading")
+                _SHIPPER.log(msg, force=True)
+
+            def _on_prog(pct, done_s, total_s, spd_s, eta_s, note):
+                line = f"[gdrive] {pct}% ({done_s} / {total_s}) @ {spd_s} ETA {eta_s}" + (f" | {note}" if note else "")
+                if _SHIPPER is not None:
+                    _SHIPPER.update(phase=f"uploading {pct}%", progress=pct)
+                    _SHIPPER.log(line)
+
+            client = GDriveClient(creds)
+            client.upload_file_resumable(
+                str(local_out),
+                folder_path,
+                remote_name=file_name,
+                on_progress=_on_prog,
+                chunk_size=64 * 1024 * 1024,
+                max_retries=30,
+            )
+            if _SHIPPER is not None:
+                _SHIPPER.log(f"[gdrive] Upload complete -> {dst_remote}", force=True)
+            return
     run([
         "rclone", "copyto", str(local_out), dst_remote,
         "--drive-chunk-size", "64M", "--buffer-size", "64M",
@@ -449,6 +481,9 @@ def process_item(item, chunk_index=None, chunk_total=None, chunk_out_path=None):
     rclone_upload(local_out, dst_remote)
     write_summary(title, profile, size_mb, dst_remote)
     shutil.rmtree(TMP_DIR, ignore_errors=True)
+    if _SHIPPER is not None:
+        _SHIPPER.update(force=True, status="done", phase="complete", progress=100)
+        _SHIPPER.log(f"DONE: {title} [{profile}] ({size_mb:.1f} MB)", force=True)
     print(f"DONE: {title} [{profile}]", flush=True)
 
 

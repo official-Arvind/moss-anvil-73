@@ -42,7 +42,10 @@ def fmt_bytes(n: int) -> str:
 
 
 def api_get_json(url: str, headers: dict = None, timeout: int = 45):
-    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    hdrs = {"User-Agent": "JCinema-Cloud/6.0"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 

@@ -236,7 +236,7 @@ class JCinemaProvider : MainAPI() {
         val isAv1 = fp.contains(".av1.", ignoreCase = true) || fp.contains("av1-", ignoreCase = true) || fp.contains(" av1 ", ignoreCase = true)
         val has4kHevc = item.uhdHevcFileId.isNotBlank()
         val has4kH264 = item.uhdH264FileId.isNotBlank()
-        val is4kSource = fp.contains("2160", ignoreCase = true) || fp.contains("4k", ignoreCase = true) || fp.contains("uhd", ignoreCase = true) || has4kHevc || has4kH264
+        val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fp) || has4kHevc || has4kH264
         val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
 
         // Check ACTUAL live hardware 4K decode support on this TV/device!
@@ -254,7 +254,7 @@ class JCinemaProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
-                        name = "J Cinema • 4K Ultra HD (HEVC)",
+                        name = "J Cinema • HEVC",
                         url = "$mainUrl/stream/${item.id}?variant=4k_hevc&fullrange=1",
                         type = ExtractorLinkType.VIDEO
                     ) {
@@ -268,7 +268,7 @@ class JCinemaProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
-                        name = "J Cinema • 4K Ultra HD (H.264)",
+                        name = "J Cinema • H.264",
                         url = "$mainUrl/stream/${item.id}?variant=4k_h264&fullrange=1",
                         type = ExtractorLinkType.VIDEO
                     ) {
@@ -283,7 +283,7 @@ class JCinemaProvider : MainAPI() {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "J Cinema • 4K Original Master",
+                    name = "J Cinema • Original",
                     url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
@@ -300,7 +300,7 @@ class JCinemaProvider : MainAPI() {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "J Cinema • 1080p Full HD (Best Quality)",
+                    name = "J Cinema • Full HD",
                     url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {
@@ -315,7 +315,7 @@ class JCinemaProvider : MainAPI() {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = if (is4kSource) "J Cinema • 4K Original (Optimising 1080p...)" else "J Cinema • Original Master",
+                    name = "J Cinema • Original",
                     url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
                     type = ExtractorLinkType.VIDEO
                 ) {

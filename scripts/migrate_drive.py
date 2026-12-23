@@ -240,24 +240,15 @@ class DriveAPI:
         return files, folders
 
     def grant_temp_reader(self, file_id: str, target_email: str) -> str:
-        # Prefer private user-only reader share (least privilege); fallback to anyone reader if Workspace policy blocks user share
-        if target_email:
-            try:
-                res = self.req_json(
-                    "POST",
-                    f"https://www.googleapis.com/drive/v3/files/{file_id}/permissions?sendNotificationEmail=false&supportsAllDrives=true&fields=id",
-                    {"type": "user", "role": "reader", "emailAddress": target_email},
-                )
-                log(f"Granted temporary private reader access to {target_email} (perm={res.get('id')})", force=True)
-                return res["id"]
-            except Exception as e:
-                log(f"Private user share fallback ({e}) -> using temporary link reader permission", force=True)
+        # Strict least-privilege: ONLY private user-to-user reader share (NEVER public "anyone" links!)
+        if not target_email or "@" not in target_email:
+            raise RuntimeError("Refusing to share without a verified destination Google email (public link sharing is disabled).")
         res = self.req_json(
             "POST",
-            f"https://www.googleapis.com/drive/v3/files/{file_id}/permissions?supportsAllDrives=true&fields=id",
-            {"type": "anyone", "role": "reader"},
+            f"https://www.googleapis.com/drive/v3/files/{file_id}/permissions?sendNotificationEmail=false&supportsAllDrives=true&fields=id",
+            {"type": "user", "role": "reader", "emailAddress": target_email},
         )
-        log(f"Granted temporary reader permission (perm={res.get('id')})", force=True)
+        log(f"Granted temporary private reader access to {target_email} (perm={res.get('id')})", force=True)
         return res["id"]
 
     def revoke_permission(self, file_id: str, perm_id: str):

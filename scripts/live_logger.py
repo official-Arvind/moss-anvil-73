@@ -41,14 +41,14 @@ class LiveLogShipper:
             self.buf.append(f"[{ts}] {clean}")
             if len(self.buf) > 120:
                 self.buf = self.buf[-120:]
-        if force or (time.time() - self.last_flush) >= 10.0:
+        if force or (time.time() - self.last_flush) >= 15.0:
             self.flush()
 
     def update(self, force: bool = False, **kwargs):
         if "movie_title" in kwargs and kwargs["movie_title"]:
             self.movie_title = str(kwargs.pop("movie_title")).strip()[:140]
         self.meta.update(kwargs)
-        if force or (time.time() - self.last_flush) >= 10.0:
+        if force or (time.time() - self.last_flush) >= 15.0:
             self.flush()
 
     def flush(self):
@@ -84,4 +84,4 @@ class LiveLogShipper:
             with urllib.request.urlopen(req, timeout=6) as r:
                 r.read()
         except Exception:
-            pass
+            self.last_flush = time.time() + 30.0  # back off 45s total on transient errors

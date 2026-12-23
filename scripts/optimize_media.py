@@ -226,7 +226,7 @@ def extract_and_upload_subtitles(local_in: pathlib.Path, media_id: str):
                 f"{API_BASE}/api/sync/subtitles",
                 data=json.dumps({"media_id": media_id, "tracks": tracks}).encode("utf-8"),
                 method="POST",
-                headers={"Content-Type": "application/json", "X-Sync-Secret": SYNC_SECRET},
+                headers={"Content-Type": "application/json", "X-Sync-Secret": SYNC_SECRET, "User-Agent": "JCinema-Runner/1.0"},
             )
             with urllib.request.urlopen(req, timeout=25) as resp:
                 print(f"Uploaded {len(tracks)} VTT subtitle tracks to Cloudflare D1:", resp.read().decode())

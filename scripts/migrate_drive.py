@@ -553,9 +553,19 @@ def run_migration(spec: dict):
                     log(f"  [{idx}/{total_files}] Replacing mismatched file on dest: {f['rel_path']}")
                     dst.delete_permanently(existing["id"])
 
+            file_perm_id = None
             try:
                 t0 = time.time()
-                res = dst.copy_file(f["id"], dst_parent_id, f["name"])
+                try:
+                    res = dst.copy_file(f["id"], dst_parent_id, f["name"])
+                except RuntimeError as ce:
+                    if " 404:" in str(ce) or "notFound" in str(ce):
+                        # Folder ACL propagation can lag on large folders — grant instant direct file-level reader permission
+                        file_perm_id = src.grant_temp_reader(f["id"], dst.email)
+                        time.sleep(0.5)
+                        res = dst.copy_file(f["id"], dst_parent_id, f["name"])
+                    else:
+                        raise
                 dt = time.time() - t0
                 copied_count += 1
                 copied_records.append((f, res["id"]))
@@ -568,6 +578,9 @@ def run_migration(spec: dict):
             except Exception as e:
                 log(f"  [{idx}/{total_files}] COPY FAILED: {f['rel_path']} -> {e}", force=True)
                 failed_records.append((f, str(e)))
+            finally:
+                if file_perm_id:
+                    src.revoke_permission(f["id"], file_perm_id)
 
         # Step 3: Independent Cryptographic Verification of EVERY copied file
         _SHIPPER.update(force=True, phase="verifying", progress=68)

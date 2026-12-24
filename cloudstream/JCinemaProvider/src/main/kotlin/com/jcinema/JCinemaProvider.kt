@@ -239,18 +239,16 @@ class JCinemaProvider : MainAPI() {
         val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fp) || has4kHevc || has4kH264
         val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
 
-        // Check ACTUAL live hardware 4K decode support on this TV/device!
-        // On 1080p-max TVs (e.g. TCL 32S6500S Realtek RTD2841), BOTH supports4kHevc and supports4kH264 are FALSE,
-        // so we NEVER emit 4K links that crash ExoPlayer with NO_EXCEEDS_CAPABILITIES (4003).
-        val supports4kHevc = deviceSupportsHardwareCodec("video/hevc", require4k = true)
-        val supports4kH264 = deviceSupportsHardwareCodec("video/avc", require4k = true)
-        val supportsAv1 = deviceSupportsHardwareCodec("video/av01", require4k = false)
-        val canDecodeAny4k = supports4kHevc || supports4kH264
+        // Smart Dual-4K Routing (ALWAYS show 1 device-matched 4K + 1 Best-Quality 1080p = 2 qualities on 4K titles!):
+        // - New TVs / Android 10+ with hardware HEVC 4K -> prefer 4K-HEVC (fallback 4K-H264 -> Original 4K)
+        // - Older TVs (Android 9 / RTD2841 / non-HEVC-4K) -> prefer 4K-H264 (fallback 4K-HEVC -> Original 4K)
+        val useHevc4k = preferHevc4k()
         var emitted = false
 
-        // 1) Emit ONLY ONE 4K stream — and ONLY if this TV's hardware decoder genuinely supports 3840x2160!
-        if (canDecodeAny4k && (has4kHevc || has4kH264)) {
-            if (supports4kHevc && has4kHevc) {
+        // 1) Emit EXACTLY ONE 4K stream matched to this device's codec capability
+        if (has4kHevc || has4kH264) {
+            val pickHevc = if (useHevc4k) has4kHevc else !has4kH264
+            if (pickHevc && has4kHevc) {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
@@ -264,7 +262,7 @@ class JCinemaProvider : MainAPI() {
                     }
                 )
                 emitted = true
-            } else if (supports4kH264 && has4kH264) {
+            } else if (has4kH264) {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
@@ -279,7 +277,7 @@ class JCinemaProvider : MainAPI() {
                 )
                 emitted = true
             }
-        } else if (canDecodeAny4k && is4kSource && item.gdriveFileId.isNotBlank() && (!isAv1 || supportsAv1)) {
+        } else if (is4kSource && item.gdriveFileId.isNotBlank()) {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,

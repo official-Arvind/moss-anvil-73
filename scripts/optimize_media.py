@@ -152,7 +152,7 @@ def probe_video_info(local_path: pathlib.Path) -> dict:
     res = subprocess.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name,pix_fmt,width,height,color_transfer,color_primaries,color_space,profile,level:format=duration",
+            "-show_entries", "stream=codec_name,pix_fmt,width,height,color_transfer,color_primaries,color_space,profile,level,bit_rate:format=duration,bit_rate",
             "-of", "json", str(local_path),
         ],
         capture_output=True,
@@ -173,6 +173,7 @@ def probe_video_info(local_path: pathlib.Path) -> dict:
         "level": int(st.get("level") or 0),
         "hdr": hdr,
         "duration": dur,
+        "bit_rate": int(st.get("bit_rate") or (data.get("format") or {}).get("bit_rate") or 0),
     }
 
 
@@ -245,7 +246,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
 
     # === PROFILE 1: 4K-HEVC (Modern 4K TVs / Android TV 10+ / Apple TV) ===
     if profile == "4K-HEVC":
-        if ss is None and info.get("codec") == "hevc" and info.get("width", 0) >= 2560:
+        if ss is None and info.get("codec") == "hevc" and info.get("width", 0) >= 2560 and (info.get("bit_rate") or 0) <= 45_000_000:
             print("FAST-PATH [4K-HEVC]: Source is already 4K HEVC -> lossless video remux (-c:v copy)!", flush=True)
             cmd = [
                 "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
@@ -266,7 +267,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-c:v", "libx265", "-tag:v", "hvc1",
             "-preset", "veryfast", "-crf", "17",
             "-pix_fmt", "yuv420p10le" if hdr else "yuv420p",
-            "-x265-params", "aq-mode=3:bframes=4",
+            "-x265-params", "level-idc=51:vbv-maxrate=45000:vbv-bufsize=90000:aq-mode=3:bframes=4",
             "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
         ]
@@ -275,7 +276,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
 
     # === PROFILE 2: 4K-H264 (Older TVs / Android 9 TVs / non-HEVC Browsers) ===
     if profile == "4K-H264":
-        if ss is None and info.get("codec") == "h264" and info.get("pix_fmt") == "yuv420p" and not hdr and info.get("width", 0) >= 2560:
+        if ss is None and info.get("codec") == "h264" and info.get("pix_fmt") == "yuv420p" and not hdr and info.get("width", 0) >= 2560 and (info.get("bit_rate") or 0) <= 35_000_000:
             print("FAST-PATH [4K-H264]: Source is already 8-bit 4K H.264 SDR -> lossless remux!", flush=True)
             cmd = [
                 "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
@@ -325,6 +326,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         and 0 < info.get("width", 0) <= 1920
         and 0 < info.get("height", 0) <= 1080
         and info.get("level", 41) <= 42
+        and (info.get("bit_rate") or 0) <= 14_000_000
     )
     if can_copy_1080:
         print("FAST-PATH [1080p]: Source is already clean 8-bit H.264 1080p SDR -> lossless remux (-c:v copy)!", flush=True)
@@ -355,7 +357,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         "-vf", vf,
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
         "-preset", "faster", "-crf", "18",
-        "-maxrate", "10M", "-bufsize", "20M",
+        "-maxrate", "12M", "-bufsize", "24M",
         "-x264-params", "aq-mode=3:bframes=2:ref=3",
         "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
         "-c:a", "aac", "-ac", "2", "-b:a", "320k",

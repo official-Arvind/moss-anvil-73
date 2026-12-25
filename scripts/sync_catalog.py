@@ -179,7 +179,7 @@ def clean_name(raw: str) -> str:
     s = re.sub(r"[._]+", " ", s)
     s = decode_leetspeak(s)
     s = re.split(
-        r"\b(2160p|1080p|720p|480p|360p|4k|uhd|web-dl|webdl|webrip|bluray|brrip|hdrip|hdtc|pre-hd|prehd|camrip|amzn|nf|hevc|x265|x264|h\.?264|h\.?265|10bit|hdr|dovi|multi|hindi|english|dubbed|south|dual\s+audio|uncut|full\s+movie|ddp|aac|imax|encore|esub|hdhub|4khdhub|original\s+reloaded)\b",
+        r"\b(2160p|1080p|720p|480p|360p|4k|uhd|web-?dl|webrip|bluray|brrip|hdrip|hdtc|pre-?hd|camrip|amzn|nf|hevc|x265|x264|h\.?264|h\.?265|10bit|hdr|dovi|multi|hindi|english|dubbed|south|dual\s+audio|uncut|unrated|extended|collector'?s?\s+edition|special\s+edition|director'?s?\s+cut|theatrical(\s+cut)?|ultimate\s+edition|anniversary\s+edition|remastered|full\s+movie|ddp|aac|imax|encore|esub|hdhub|4khdhub|original\s+reloaded)\b",
         s, flags=re.IGNORECASE,
     )[0]
     s = re.sub(r"\b(the\s+movie)\s*$", "", s, flags=re.I)
@@ -224,8 +224,25 @@ def fetch_cinemeta(kind: str, query: str, year: int = 0):
         return CINEMETA_CACHE[key]
     res = {}
     try:
-        data = http_json(f"https://v3-cinemeta.strem.io/catalog/{c_type}/top/search={urllib.parse.quote(query)}.json", timeout=15)
-        metas = data.get("metas") or []
+        queries = [query]
+        if ":" in query:
+            queries.append(query.split(":", 1)[0].strip())
+        words = query.split()
+        if len(words) > 2:
+            queries.append(" ".join(words[:2]))
+        if len(words) > 1:
+            queries.append(words[0])
+        metas = []
+        seen_q = set()
+        for qcand in queries:
+            qcand = qcand.strip()
+            if not qcand or qcand.lower() in seen_q:
+                continue
+            seen_q.add(qcand.lower())
+            data = http_json(f"https://v3-cinemeta.strem.io/catalog/{c_type}/top/search={urllib.parse.quote(qcand)}.json", timeout=15)
+            metas = data.get("metas") or []
+            if metas:
+                break
         best = None
         if metas:
             if year:
@@ -673,21 +690,30 @@ def main():
             prev_rank = (0 if prev.get("drive_id") == "gphotos" else 1, prev.get("size_bytes", 0))
             curr_rank = (0 if it.get("drive_id") == "gphotos" else 1, it.get("size_bytes", 0))
             if curr_rank > prev_rank:
-                best_by_key[dkey] = it
+                winner, loser = dict(it), prev
+            else:
+                winner, loser = dict(prev), it
+            for fld in ("opt_file_id", "opt_size", "uhd_h264_file_id", "uhd_h264_size", "uhd_hevc_file_id", "uhd_hevc_size", "poster", "backdrop", "overview", "imdb_id"):
+                if not winner.get(fld) and loser.get(fld):
+                    winner[fld] = loser[fld]
+            best_by_key[dkey] = winner
     before_n = len(items_out)
     items_out = list(best_by_key.values())
     if len(items_out) < before_n:
         print(f"Deduplicated {before_n - len(items_out)} lower-quality/duplicate copy(ies); {len(items_out)} unique item(s) remaining.")
 
     if hidden_file_ids:
-        items_out = [it for it in items_out if it.get("file_id") not in hidden_file_ids]
+        items_out = [
+            it for it in items_out
+            if it.get("gdrive_file_id") not in hidden_file_ids and it.get("opt_file_id") not in hidden_file_ids
+        ]
     print(f"Pushing {len(items_out)} item(s), {len(subs_out)} sub(s), {len(drive_quotas)} drive(s)...")
     resp = http_json(
         f"{API_BASE}/api/sync/catalog", method="POST",
         headers={"X-Sync-Secret": SYNC_SECRET},
         body={
             "items": items_out, "subtitles": subs_out, "drive_quotas": drive_quotas,
-            "albums_data": albums_data, "prune": True, "replace_subtitles": True,
+            "albums_data": albums_data, "prune": True, "replace_subtitles": False,
         },
         timeout=60,
     )

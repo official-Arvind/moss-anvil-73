@@ -266,7 +266,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-c:v", "libx265", "-tag:v", "hvc1",
             "-preset", "veryfast", "-crf", "17",
             "-pix_fmt", "yuv420p10le" if hdr else "yuv420p",
-            "-x265-params", "aq-mode=3:bframes=4",
+            "-x265-params", "aq-mode=2:bframes=4",
             "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
         ]
@@ -303,7 +303,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-c:v", "libx264", "-profile:v", "high", "-level", "5.1",
             "-preset", "veryfast", "-crf", "17",
             "-maxrate", "35M", "-bufsize", "70M",
-            "-x264-params", "aq-mode=3:bframes=2:ref=3",
+            "-x264-params", "aq-mode=2:bframes=2:ref=2",
             "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
             "-c:a", "aac", "-ac", "2", "-b:a", "320k",
             "-movflags", movflags, str(dst_path),
@@ -356,7 +356,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
         "-preset", "faster", "-crf", "16",
         "-maxrate", "22M", "-bufsize", "44M",
-        "-x264-params", "aq-mode=3:bframes=2:ref=3",
+        "-x264-params", "aq-mode=2:bframes=2:ref=2",
         "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
         "-c:a", "aac", "-ac", "2", "-b:a", "320k",
         "-movflags", movflags, str(dst_path),
@@ -395,7 +395,7 @@ def rclone_upload(local_out: pathlib.Path, dst_remote: str):
             def _on_prog(pct, done_s, total_s, spd_s, eta_s, note):
                 line = f"[gdrive] {pct}% ({done_s} / {total_s}) @ {spd_s} ETA {eta_s}" + (f" | {note}" if note else "")
                 if _SHIPPER is not None:
-                    _SHIPPER.update(phase=f"uploading {pct}%", progress=pct)
+                    _SHIPPER.update(phase=f"uploading {pct}%", percent=pct)
                     _SHIPPER.log(line)
 
             client = GDriveClient(creds)

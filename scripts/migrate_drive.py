@@ -90,7 +90,7 @@ class DriveAPI:
         if not self.access_token or (time.time() - self.token_at) > 2400:
             self.refresh_access_token()
 
-    def req_json(self, method: str, url: str, body: dict = None, max_retries: int = 8):
+    def req_json(self, method: str, url: str, body: dict = None, max_retries: int = 8, fail_fast_quota: bool = False):
         for attempt in range(1, max_retries + 1):
             self.ensure_token()
             headers = {
@@ -121,11 +121,14 @@ class DriveAPI:
                     continue
                 if "storagequotaexceeded" in low or "dailylimitexceeded" in low or "teamdrivefilelimitexceeded" in low:
                     raise QuotaExceededError(f"Google Drive quota exceeded ({code}): {err_body[:300]}")
+                is_user_rate = code == 403 and any(k in low for k in ("userratelimitexceeded", "ratelimitexceeded", "sharingratelimitexceeded"))
+                if fail_fast_quota and is_user_rate and attempt >= 2:
+                    raise RuntimeError(f"Drive API {method} {code}: {err_body[:400]}")
                 retryable = code in (429, 500, 502, 503, 504) or (
                     code == 403 and any(k in low for k in ("userratelimitexceeded", "ratelimitexceeded", "backenderror", "sharingratelimitexceeded"))
                 )
                 if retryable and attempt < max_retries:
-                    wait_s = min(3 * (2 ** (attempt - 1)), 60)
+                    wait_s = 3 if (fail_fast_quota and is_user_rate) else min(3 * (2 ** (attempt - 1)), 60)
                     log(f"  [retry {attempt}/{max_retries}] HTTP {code} on {method}, sleeping {wait_s}s...")
                     time.sleep(wait_s)
                     continue
@@ -286,6 +289,8 @@ class DriveAPI:
             "POST",
             f"https://www.googleapis.com/drive/v3/files/{src_file_id}/copy?supportsAllDrives=true&fields=id,name,size,md5Checksum,trashed,owners(emailAddress)",
             {"name": name, "parents": [dst_parent_id]},
+            max_retries=4,
+            fail_fast_quota=True,
         )
 
     def get_file_meta(self, file_id: str) -> dict:
@@ -464,7 +469,7 @@ def run_migration(spec: dict):
         job_name=f"Drive Migration: {src.name} -> {dst.name} [{scope}]",
         movie_title=f"Migrate {src.name} -> {dst.name} ({scope})",
     )
-    _SHIPPER.update(force=True, status="running", phase="preflight", progress=0)
+    _SHIPPER.update(force=True, status="running", phase="preflight", percent=0)
 
     src_about = src.get_about()
     dst_about = dst.get_about()
@@ -478,7 +483,7 @@ def run_migration(spec: dict):
     src_root_id = src.find_child_folder(src_root_name, "root")
     if not src_root_id:
         log(f"No '{src_root_name}' folder found on {src.name}. Nothing to migrate.", force=True)
-        _SHIPPER.update(force=True, status="done", phase="nothing to migrate", progress=100)
+        _SHIPPER.update(force=True, status="done", phase="nothing to migrate", percent=100)
         return
 
     log(f"Scanning '{src_root_name}' on {src.name}...", force=True)
@@ -489,7 +494,7 @@ def run_migration(spec: dict):
 
     if total_files == 0:
         log("Zero matching files found for selected scope. Exiting cleanly.", force=True)
-        _SHIPPER.update(force=True, status="done", phase="complete", progress=100)
+        _SHIPPER.update(force=True, status="done", phase="complete", percent=100)
         return
 
     # Quota pre-check on destination (leave 500 MB safety buffer)
@@ -502,7 +507,7 @@ def run_migration(spec: dict):
         for i, f in enumerate(target_files, 1):
             log(f"  [DRY-RUN {i}/{total_files}] {f['rel_path']} ({fmt_bytes(f['size'])})")
         log("Dry run finished — no files copied or wiped.", force=True)
-        _SHIPPER.update(force=True, status="done", phase="dry-run complete", progress=100)
+        _SHIPPER.update(force=True, status="done", phase="dry-run complete", percent=100)
         return
 
     # Ensure destination J Cinema folder exists (merges into existing folder cleanly)
@@ -517,12 +522,12 @@ def run_migration(spec: dict):
 
     try:
         # Step 1: Temporary least-privilege reader share on Source J Cinema folder
-        _SHIPPER.update(force=True, phase="sharing", progress=5)
+        _SHIPPER.update(force=True, phase="sharing", percent=5)
         perm_id = src.grant_temp_reader(src_root_id, dst.email)
         time.sleep(1.5)  # brief propagation pause for Drive ACLs
 
         # Step 2: Server-side copy every file (0 bytes bandwidth)
-        _SHIPPER.update(force=True, phase="copying", progress=10)
+        _SHIPPER.update(force=True, phase="copying", percent=10)
         copied_count = 0
         skipped_count = 0
         consecutive_rate_limits = 0
@@ -541,7 +546,7 @@ def run_migration(spec: dict):
                     skipped_count += 1
                     copied_records.append((f, existing["id"]))
                     log(f"  [{idx}/{total_files}] SKIP (already on dest): {f['rel_path']} ({fmt_bytes(f['size'])})")
-                    _SHIPPER.update(phase=f"copying {idx}/{total_files}", progress=pct)
+                    _SHIPPER.update(phase=f"copying {idx}/{total_files}", percent=pct)
                     continue
                 else:
                     # Partial/stale file on destination -> remove before clean copy
@@ -566,7 +571,7 @@ def run_migration(spec: dict):
                 consecutive_rate_limits = 0
                 copied_records.append((f, res["id"]))
                 log(f"  [{idx}/{total_files}] COPIED in {dt:.1f}s (server-side): {f['rel_path']} ({fmt_bytes(f['size'])})")
-                _SHIPPER.update(phase=f"copying {idx}/{total_files}", progress=pct)
+                _SHIPPER.update(phase=f"copying {idx}/{total_files}", percent=pct)
             except QuotaExceededError as qe:
                 log(f"ABORT: {qe}", force=True)
                 failed_records.append((f, str(qe)))
@@ -593,7 +598,7 @@ def run_migration(spec: dict):
                     src.revoke_permission(f["id"], file_perm_id)
 
         # Step 3: Independent Cryptographic Verification of EVERY copied file
-        _SHIPPER.update(force=True, phase="verifying", progress=68)
+        _SHIPPER.update(force=True, phase="verifying", percent=68)
         log(f"\n=== VERIFYING {len(copied_records)}/{total_files} FILES ON {dst.name} ===", force=True)
         verified_pairs = []
         for idx, (f, dst_fid) in enumerate(copied_records, 1):
@@ -605,7 +610,7 @@ def run_migration(spec: dict):
                 log(f"  [VERIFY FAILED] {f['rel_path']} -> {reason}", force=True)
                 failed_records.append((f, f"verify: {reason}"))
             pct = 68 + int((idx / max(len(copied_records), 1)) * 17)
-            _SHIPPER.update(phase=f"verifying {idx}/{len(copied_records)}", progress=pct)
+            _SHIPPER.update(phase=f"verifying {idx}/{len(copied_records)}", percent=pct)
 
         if failed_records or len(verified_pairs) != total_files:
             log(
@@ -620,7 +625,7 @@ def run_migration(spec: dict):
 
         # Step 4: Wipe verified files/folders from Source Drive
         if wipe_source:
-            _SHIPPER.update(force=True, phase="wiping source", progress=88)
+            _SHIPPER.update(force=True, phase="wiping source", percent=88)
             log(f"\n=== WIPING VERIFIED FILES FROM {src.name} ===", force=True)
             if scope == "everything" and all_root_count == len(verified_pairs):
                 # Revoke permission first, then permanently delete the entire J Cinema folder on Source
@@ -648,7 +653,7 @@ def run_migration(spec: dict):
         else:
             log("Wipe source disabled — source files kept intact.", force=True)
 
-        _SHIPPER.update(force=True, status="done", phase="complete", progress=100)
+        _SHIPPER.update(force=True, status="done", phase="complete", percent=100)
         log(
             f"\nMIGRATION COMPLETE: {copied_count} copied, {skipped_count} skipped, "
             f"{len(verified_pairs)} verified ({fmt_bytes(total_bytes)}), source wiped={wipe_source}.",

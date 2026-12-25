@@ -46,13 +46,21 @@ class JCinemaProvider : MainAPI() {
     companion object {
         @Volatile private var cachedAuthHeader: String = ""
         @Volatile private var cachedAuthExpMs: Long = 0L
+        @Volatile private var directUnavailableUntilMs: Long = 0L
+        @Volatile private var cachedCatalog: List<JCItem> = emptyList()
+        @Volatile private var cachedCatalogAtMs: Long = 0L
+        private const val CATALOG_TTL_MS = 60_000L
+        private const val MIN_TOKEN_REMAINING_MS = 900_000L // Require >= 15 min remaining
         private val mapper = jacksonObjectMapper()
     }
 
     private suspend fun getReadonlyAuthHeader(sampleItemId: String, baseHeaders: Map<String, String>): String {
         val now = System.currentTimeMillis()
-        if (cachedAuthHeader.isNotBlank() && cachedAuthExpMs > now + 300_000L) {
+        if (cachedAuthHeader.isNotBlank() && cachedAuthExpMs > now + MIN_TOKEN_REMAINING_MS) {
             return cachedAuthHeader
+        }
+        if (directUnavailableUntilMs > now) {
+            return ""
         }
         return runCatching {
             val respText = app.get(
@@ -64,14 +72,19 @@ class JCinemaProvider : MainAPI() {
             if (node.path("mode").asText("") == "direct") {
                 val auth = node.path("headers").path("Authorization").asText("")
                 val exp = node.path("expires_at").asLong(0L)
-                if (auth.startsWith("Bearer ") && exp > now + 60_000L) {
+                if (auth.startsWith("Bearer ") && exp > now + 300_000L) {
                     cachedAuthHeader = auth
                     cachedAuthExpMs = exp
+                    directUnavailableUntilMs = 0L
                     return@runCatching auth
                 }
             }
+            directUnavailableUntilMs = now + 180_000L
             ""
-        }.getOrDefault("")
+        }.getOrElse {
+            directUnavailableUntilMs = now + 60_000L
+            ""
+        }
     }
     override var name = "J Cinema"
     override val hasMainPage = true
@@ -83,7 +96,19 @@ class JCinemaProvider : MainAPI() {
 
     private fun isHardwareCodecName(codecName: String): Boolean {
         val n = codecName.lowercase()
-        return !n.startsWith("omx.google.") && !n.startsWith("c2.android.") && !n.contains("sw.")
+        return !n.startsWith("omx.google.") &&
+            !n.startsWith("c2.android.") &&
+            !n.startsWith("c2.google.") &&
+            !n.startsWith("omx.ffmpeg.") &&
+            !n.contains(".sw.") &&
+            !n.contains("_sw") &&
+            !n.contains("-sw") &&
+            !n.contains(".software")
+    }
+
+    private fun isKnownWeakTv(): Boolean {
+        val sig = "${Build.HARDWARE} ${Build.BOARD} ${Build.MODEL} ${Build.DEVICE}"
+        return Regex("""RTD2841|TCL.*32S|AFTM|AFTT""", RegexOption.IGNORE_CASE).containsMatchIn(sig)
     }
 
     private fun deviceSupportsHardwareCodec(mime: String, require4k: Boolean): Boolean = runCatching {
@@ -99,8 +124,8 @@ class JCinemaProvider : MainAPI() {
     }.getOrDefault(false)
 
     private fun preferHevc4k(): Boolean {
-        // Older Android 9 and below TVs (e.g. RTD2841) run H.264 4K more reliably unless 4K HEVC hardware is confirmed on Android 10+
-        if (Build.VERSION.SDK_INT < 29) return false
+        // Older Android 9 and below TVs (e.g. TCL 32S6500S / RTD2841) run H.264 more reliably unless Android 10+ HW 4K HEVC is confirmed
+        if (Build.VERSION.SDK_INT < 29 || isKnownWeakTv()) return false
         return deviceSupportsHardwareCodec("video/hevc", require4k = true)
     }
 
@@ -113,13 +138,25 @@ class JCinemaProvider : MainAPI() {
         return trimmed.split(",").map { it.trim() }.filter { it.isNotBlank() }
     }
 
-    private suspend fun fetchCatalog(): List<JCItem> {
-        val ts = System.currentTimeMillis()
-        val text = app.get(
-            "$mainUrl/api/catalog?t=$ts",
-            headers = mapOf("Cache-Control" to "no-cache, no-store"),
-        ).text
-        return AppUtils.tryParseJson<JCCatalogResponse>(text)?.items ?: emptyList()
+    private suspend fun fetchCatalog(forceFresh: Boolean = false): List<JCItem> {
+        val now = System.currentTimeMillis()
+        if (!forceFresh && cachedCatalog.isNotEmpty() && (now - cachedCatalogAtMs) < CATALOG_TTL_MS) {
+            return cachedCatalog
+        }
+        val fetched = runCatching {
+            val text = app.get(
+                "$mainUrl/api/catalog?t=$now",
+                headers = mapOf("Cache-Control" to "no-cache, no-store"),
+                timeout = 12
+            ).text
+            AppUtils.tryParseJson<JCCatalogResponse>(text)?.items ?: emptyList()
+        }.getOrNull()
+        if (!fetched.isNullOrEmpty()) {
+            cachedCatalog = fetched
+            cachedCatalogAtMs = now
+            return fetched
+        }
+        return cachedCatalog
     }
 
     private fun toMovieCard(m: JCItem): SearchResponse {
@@ -138,11 +175,14 @@ class JCinemaProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val items = fetchCatalog()
+        if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
+        val items = fetchCatalog(forceFresh = true)
         val movies = items.filter { it.mediaType == "movie" }
             .sortedWith(compareByDescending<JCItem> { it.year }.thenBy { it.title })
         val seriesMap = items.filter { it.mediaType == "episode" }
             .groupBy { it.showName.ifBlank { "Unknown Show" } }
+            .entries
+            .sortedWith(compareByDescending<Map.Entry<String, List<JCItem>>> { it.value.first().year }.thenBy { it.key })
 
         val lists = mutableListOf<HomePageList>()
         if (movies.isNotEmpty()) {
@@ -152,24 +192,26 @@ class JCinemaProvider : MainAPI() {
             lists.add(HomePageList("TV Series", seriesMap.map { (name, eps) -> toSeriesCard(name, eps) }))
         }
 
-        val tagBuckets = linkedMapOf<String, MutableList<SearchResponse>>()
+        val tagBuckets = linkedMapOf<String, LinkedHashMap<String, SearchResponse>>()
         val priorityTags = listOf("Bollywood", "Hollywood", "Cartoon", "Anime", "Action", "Sci-Fi", "Drama", "Thriller", "Comedy", "NSFW")
         for (m in movies) {
+            val card = toMovieCard(m)
             for (g in parseGenres(m.genres)) {
-                tagBuckets.getOrPut(g) { mutableListOf() }.add(toMovieCard(m))
+                tagBuckets.getOrPut(g) { linkedMapOf() }.putIfAbsent(card.url, card)
             }
         }
         for ((showName, eps) in seriesMap) {
             val first = eps.first()
+            val card = toSeriesCard(showName, eps)
             for (g in parseGenres(first.genres)) {
-                tagBuckets.getOrPut(g) { mutableListOf() }.add(toSeriesCard(showName, eps))
+                tagBuckets.getOrPut(g) { linkedMapOf() }.putIfAbsent(card.url, card)
             }
         }
 
         val orderedTags = priorityTags.filter { tagBuckets.containsKey(it) } +
             tagBuckets.keys.filter { it !in priorityTags }.sorted()
         for (tag in orderedTags) {
-            val cards = tagBuckets[tag]
+            val cards = tagBuckets[tag]?.values?.toList()
             if (!cards.isNullOrEmpty()) {
                 lists.add(HomePageList(tag, cards))
             }
@@ -180,25 +222,38 @@ class JCinemaProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.lowercase().trim()
+        if (q.isBlank()) return emptyList()
         val items = fetchCatalog()
-        val out = mutableListOf<SearchResponse>()
+        val scored = mutableListOf<Pair<Int, SearchResponse>>()
 
-        items.filter { m ->
-            m.mediaType == "movie" && (
-                m.title.lowercase().contains(q) ||
-                m.genres.lowercase().contains(q) ||
-                m.year.toString().contains(q)
-            )
-        }.forEach { out.add(toMovieCard(it)) }
+        items.filter { it.mediaType == "movie" }.forEach { m ->
+            val t = m.title.lowercase()
+            val score = when {
+                t == q -> 0
+                t.startsWith(q) -> 1
+                t.contains(q) -> 2
+                m.year.toString() == q -> 3
+                m.genres.lowercase().contains(q) -> 4
+                else -> 99
+            }
+            if (score < 99) scored.add(score to toMovieCard(m))
+        }
 
         items.filter { it.mediaType == "episode" }
             .groupBy { it.showName.ifBlank { "Unknown Show" } }
-            .filter { (showName, eps) ->
-                showName.lowercase().contains(q) || eps.first().genres.lowercase().contains(q)
+            .forEach { (showName, eps) ->
+                val s = showName.lowercase()
+                val score = when {
+                    s == q -> 0
+                    s.startsWith(q) -> 1
+                    s.contains(q) -> 2
+                    eps.first().genres.lowercase().contains(q) -> 4
+                    else -> 99
+                }
+                if (score < 99) scored.add(score to toSeriesCard(showName, eps))
             }
-            .forEach { (showName, eps) -> out.add(toSeriesCard(showName, eps)) }
 
-        return out
+        return scored.sortedWith(compareBy({ it.first }, { it.second.name })).map { it.second }
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -248,15 +303,20 @@ class JCinemaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val items = fetchCatalog()
         val cleanData = java.net.URLDecoder.decode(data.trim().trim('"'), "UTF-8")
             .substringBefore("?")
             .substringBefore("#")
             .substringAfterLast("/")
             .trim()
-        val item = items.find { it.id == data || it.id == cleanData }
+        var items = fetchCatalog()
+        var item = items.find { it.id == data || it.id == cleanData }
             ?: items.find { data.contains(it.id) }
-            ?: return false
+        if (item == null) {
+            items = fetchCatalog(forceFresh = true)
+            item = items.find { it.id == data || it.id == cleanData }
+                ?: items.find { data.contains(it.id) }
+        }
+        if (item == null) return false
 
         item.subtitles.forEach { sub ->
             subtitleCallback.invoke(
@@ -272,106 +332,81 @@ class JCinemaProvider : MainAPI() {
         val heapMb = (Runtime.getRuntime().maxMemory() / (1024L * 1024L)).coerceAtLeast(64L)
         val defaultHdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)")
 
-        // Zero-latency direct Google India Edge builder (single token cached in RAM for 40+ min -> ~1s Play-to-Frame!)
         val roAuth = getReadonlyAuthHeader(item.id, defaultHdrs)
-        fun directOrProxy(fileId: String, variant: String): Pair<String, Map<String, String>> {
-            if (roAuth.isNotBlank() && fileId.isNotBlank()) {
-                val directUrl = "https://content.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
-                val h = defaultHdrs.toMutableMap()
-                h["Authorization"] = roAuth
-                return directUrl to h
+        val hasDirect = roAuth.isNotBlank()
+
+        suspend fun emitStream(label: String, fileId: String, variant: String, quality: Int, direct: Boolean) {
+            val sUrl = if (direct && fileId.isNotBlank()) {
+                "https://content.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
+            } else {
+                "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1"
             }
-            return "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1" to defaultHdrs
+            val sHdrs = if (direct && fileId.isNotBlank()) {
+                defaultHdrs.toMutableMap().apply { put("Authorization", roAuth) }
+            } else {
+                defaultHdrs
+            }
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = label,
+                    url = sUrl,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.quality = quality
+                    this.referer = if (direct) "" else mainUrl
+                    this.headers = sHdrs
+                }
+            )
         }
 
-        // Force-allow 4K first on every 4K title (matched to device capability, software-decode friendly via CloudStream Player settings),
-        // followed immediately by Best-Quality 1080p so CloudStream auto-falls back to 1080p cleanly if a TV cannot decode 4K.
         val useHevc4k = preferHevc4k()
         var emitted = false
+        val primary4kSpec: Triple<String, String, String>? = when {
+            has4kHevc && useHevc4k -> Triple("J Cinema • 4K HEVC", item.uhdHevcFileId, "4k_hevc")
+            has4kH264 -> Triple("J Cinema • 4K H.264", item.uhdH264FileId, "4k_h264")
+            is4kSource && useHevc4k && item.gdriveFileId.isNotBlank() -> Triple("J Cinema • 4K Original", item.gdriveFileId, "original")
+            else -> null
+        }
 
-        // 1) Primary 4K (preferred for this device; still force-emits 4K-HEVC on older TVs when 4K-H264 isn't ready yet)
-        if (has4kHevc || has4kH264) {
-            val pickHevc = useHevc4k && has4kHevc
-            // On older TVs (!useHevc4k), ONLY emit 4K if 4K-H264 actually exists — never force 4K-HEVC (prevents decode error & fallback lag!)
-            if (pickHevc && has4kHevc) {
-                val (sUrl, sHdrs) = directOrProxy(item.uhdHevcFileId, "4k_hevc")
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "J Cinema • HEVC",
-                        url = sUrl,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.quality = Qualities.P2160.value
-                        this.referer = mainUrl
-                        this.headers = sHdrs
-                    }
-                )
-                emitted = true
-            } else if (has4kH264) {
-                val (sUrl, sHdrs) = directOrProxy(item.uhdH264FileId, "4k_h264")
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "J Cinema • H.264",
-                        url = sUrl,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.quality = Qualities.P2160.value
-                        this.referer = mainUrl
-                        this.headers = sHdrs
-                    }
-                )
-                emitted = true
-            }
-        } else if (is4kSource && useHevc4k && item.gdriveFileId.isNotBlank()) {
-            val (sUrlOrig, sHdrsOrig) = directOrProxy(item.gdriveFileId, "original")
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = "J Cinema • Original",
-                    url = sUrlOrig,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.quality = Qualities.P2160.value
-                    this.referer = mainUrl
-                    this.headers = sHdrsOrig
-                }
+        // 1) Primary fast-start Direct Google Edge links (~1s play-to-frame)
+        if (primary4kSpec != null) {
+            val (lbl, fid, vr) = primary4kSpec
+            emitStream(lbl, fid, vr, Qualities.P2160.value, direct = hasDirect)
+            emitted = true
+        }
+
+        if (item.optFileId.isNotBlank()) {
+            emitStream("J Cinema • Full HD", item.optFileId, "opt", Qualities.P1080.value, direct = hasDirect)
+            emitted = true
+        } else if (item.gdriveFileId.isNotBlank() && !emitted) {
+            emitStream(
+                "J Cinema • Original",
+                item.gdriveFileId,
+                "original",
+                if (is4kSource) Qualities.P2160.value else Qualities.P1080.value,
+                direct = hasDirect
             )
             emitted = true
         }
 
-        // 2) Instant-play 1080p Full HD (always emitted right behind 4K for seamless zero-error fallback)
-        if (item.optFileId.isNotBlank()) {
-            val (sUrlOpt, sHdrsOpt) = directOrProxy(item.optFileId, "opt")
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = "J Cinema • Full HD",
-                    url = sUrlOpt,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.quality = Qualities.P1080.value
-                    this.referer = mainUrl
-                    this.headers = sHdrsOpt
-                }
-            )
-            emitted = true
-        } else if (item.gdriveFileId.isNotBlank() && !emitted) {
-            val (sUrlFb, sHdrsFb) = directOrProxy(item.gdriveFileId, "original")
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = "J Cinema • Original",
-                    url = sUrlFb,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.quality = if (is4kSource) Qualities.P2160.value else Qualities.P1080.value
-                    this.referer = mainUrl
-                    this.headers = sHdrsFb
-                }
-            )
-            emitted = true
+        // 2) Non-expiring Cloudflare Edge proxy backups (auto-refreshes OAuth so >55-min movies NEVER die with HTTP 401!)
+        if (hasDirect) {
+            if (primary4kSpec != null) {
+                val (lbl, fid, vr) = primary4kSpec
+                emitStream("$lbl (Edge)", fid, vr, Qualities.P2160.value, direct = false)
+            }
+            if (item.optFileId.isNotBlank()) {
+                emitStream("J Cinema • Full HD (Edge)", item.optFileId, "opt", Qualities.P1080.value, direct = false)
+            } else if (item.gdriveFileId.isNotBlank() && primary4kSpec == null) {
+                emitStream(
+                    "J Cinema • Original (Edge)",
+                    item.gdriveFileId,
+                    "original",
+                    if (is4kSource) Qualities.P2160.value else Qualities.P1080.value,
+                    direct = false
+                )
+            }
         }
         return emitted
     }

@@ -237,7 +237,8 @@ class JCinemaProvider : MainAPI() {
         val has4kHevc = item.uhdHevcFileId.isNotBlank()
         val has4kH264 = item.uhdH264FileId.isNotBlank()
         val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fp) || has4kHevc || has4kH264
-        val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0")
+        val heapMb = (Runtime.getRuntime().maxMemory() / (1024L * 1024L)).coerceAtLeast(64L)
+        val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)")
 
         // Smart Dual-4K Routing (ALWAYS show 1 device-matched 4K + 1 Best-Quality 1080p = 2 qualities on 4K titles!):
         // - New TVs / Android 10+ with hardware HEVC 4K -> prefer 4K-HEVC (fallback 4K-H264 -> Original 4K)

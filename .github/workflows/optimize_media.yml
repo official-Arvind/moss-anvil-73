@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       max_files:
-        description: 'Max parallel jobs (up to 20)'
+        description: 'Max queued jobs (runs 20x parallel nonstop, up to 60)'
         required: false
-        default: '20'
+        default: '60'
 
 concurrency:
   group: optimize-media
@@ -36,7 +36,7 @@ jobs:
       - name: Discover unoptimized 4K & 1080p targets
         id: scan
         env:
-          MAX_FILES: ${{ github.event.inputs.max_files || '20' }}
+          MAX_FILES: ${{ github.event.inputs.max_files || '60' }}
         run: |
           MATRIX=$(python3 scripts/optimize_media.py --discover)
           echo "Pending matrix: $MATRIX"

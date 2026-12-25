@@ -525,6 +525,7 @@ def run_migration(spec: dict):
         _SHIPPER.update(force=True, phase="copying", progress=10)
         copied_count = 0
         skipped_count = 0
+        consecutive_rate_limits = 0
         for idx, f in enumerate(target_files, 1):
             pct = 10 + int((idx / max(total_files, 1)) * 55)
             dst_parent_id = dst.ensure_path(f["rel_dir"], dst_root_id)
@@ -562,6 +563,7 @@ def run_migration(spec: dict):
                         raise
                 dt = time.time() - t0
                 copied_count += 1
+                consecutive_rate_limits = 0
                 copied_records.append((f, res["id"]))
                 log(f"  [{idx}/{total_files}] COPIED in {dt:.1f}s (server-side): {f['rel_path']} ({fmt_bytes(f['size'])})")
                 _SHIPPER.update(phase=f"copying {idx}/{total_files}", progress=pct)
@@ -570,8 +572,22 @@ def run_migration(spec: dict):
                 failed_records.append((f, str(qe)))
                 break
             except Exception as e:
-                log(f"  [{idx}/{total_files}] COPY FAILED: {f['rel_path']} -> {e}", force=True)
-                failed_records.append((f, str(e)))
+                err_s = str(e)
+                log(f"  [{idx}/{total_files}] COPY FAILED: {f['rel_path']} -> {err_s}", force=True)
+                failed_records.append((f, err_s))
+                if "userRateLimitExceeded" in err_s or "dailyLimitExceeded" in err_s:
+                    consecutive_rate_limits += 1
+                    if consecutive_rate_limits >= 3:
+                        remaining = total_files - idx
+                        log(
+                            f"ABORT: Hit Google Drive 750 GB / 24h copy quota (3 consecutive userRateLimitExceeded). "
+                            f"Stopping early ({len(copied_records)} copied/verified, {remaining} remaining). "
+                            f"Re-run after ~24h to finish remaining files safely.",
+                            force=True,
+                        )
+                        break
+                else:
+                    consecutive_rate_limits = 0
             finally:
                 if file_perm_id:
                     src.revoke_permission(f["id"], file_perm_id)

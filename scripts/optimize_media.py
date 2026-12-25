@@ -301,7 +301,7 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
             "-vf", vf,
             "-c:v", "libx264", "-profile:v", "high", "-level", "5.1",
-            "-preset", "faster", "-crf", "17",
+            "-preset", "veryfast", "-crf", "17",
             "-maxrate", "35M", "-bufsize", "70M",
             "-x264-params", "aq-mode=3:bframes=2:ref=3",
             "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",

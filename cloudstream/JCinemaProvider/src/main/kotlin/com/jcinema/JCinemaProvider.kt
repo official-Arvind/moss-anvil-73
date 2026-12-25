@@ -291,7 +291,8 @@ class JCinemaProvider : MainAPI() {
 
         // 1) Primary 4K (preferred for this device; still force-emits 4K-HEVC on older TVs when 4K-H264 isn't ready yet)
         if (has4kHevc || has4kH264) {
-            val pickHevc = if (useHevc4k) has4kHevc else !has4kH264
+            val pickHevc = useHevc4k && has4kHevc
+            // On older TVs (!useHevc4k), ONLY emit 4K if 4K-H264 actually exists — never force 4K-HEVC (prevents decode error & fallback lag!)
             if (pickHevc && has4kHevc) {
                 val (sUrl, sHdrs) = directOrProxy(item.uhdHevcFileId, "4k_hevc")
                 callback.invoke(
@@ -323,7 +324,7 @@ class JCinemaProvider : MainAPI() {
                 )
                 emitted = true
             }
-        } else if (is4kSource && item.gdriveFileId.isNotBlank()) {
+        } else if (is4kSource && useHevc4k && item.gdriveFileId.isNotBlank()) {
             val (sUrlOrig, sHdrsOrig) = directOrProxy(item.gdriveFileId, "original")
             callback.invoke(
                 newExtractorLink(

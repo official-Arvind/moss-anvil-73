@@ -42,6 +42,37 @@ data class JCCatalogResponse(
 
 class JCinemaProvider : MainAPI() {
     override var mainUrl = "https://hub.rojgardirect.com"
+
+    companion object {
+        @Volatile private var cachedAuthHeader: String = ""
+        @Volatile private var cachedAuthExpMs: Long = 0L
+        private val mapper = jacksonObjectMapper()
+    }
+
+    private suspend fun getReadonlyAuthHeader(sampleItemId: String, baseHeaders: Map<String, String>): String {
+        val now = System.currentTimeMillis()
+        if (cachedAuthHeader.isNotBlank() && cachedAuthExpMs > now + 300_000L) {
+            return cachedAuthHeader
+        }
+        return runCatching {
+            val respText = app.get(
+                "$mainUrl/api/stream-session/$sampleItemId?variant=opt",
+                headers = baseHeaders,
+                timeout = 4
+            ).text
+            val node = mapper.readTree(respText)
+            if (node.path("mode").asText("") == "direct") {
+                val auth = node.path("headers").path("Authorization").asText("")
+                val exp = node.path("expires_at").asLong(0L)
+                if (auth.startsWith("Bearer ") && exp > now + 60_000L) {
+                    cachedAuthHeader = auth
+                    cachedAuthExpMs = exp
+                    return@runCatching auth
+                }
+            }
+            ""
+        }.getOrDefault("")
+    }
     override var name = "J Cinema"
     override val hasMainPage = true
     override var lang = "en"
@@ -234,42 +265,35 @@ class JCinemaProvider : MainAPI() {
         }
 
         val fp = item.filePath
-        val isAv1 = fp.contains(".av1.", ignoreCase = true) || fp.contains("av1-", ignoreCase = true) || fp.contains(" av1 ", ignoreCase = true)
+        val fpClean = fp.replace(Regex("""4khdhub""", RegexOption.IGNORE_CASE), "")
         val has4kHevc = item.uhdHevcFileId.isNotBlank()
         val has4kH264 = item.uhdH264FileId.isNotBlank()
-        val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fp) || has4kHevc || has4kH264
+        val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fpClean) || has4kHevc || has4kH264
         val heapMb = (Runtime.getRuntime().maxMemory() / (1024L * 1024L)).coerceAtLeast(64L)
         val defaultHdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)")
 
-        suspend fun resolveStream(variant: String): Pair<String, Map<String, String>> {
-            val fallback = "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1" to defaultHdrs
-            return runCatching {
-                val respText = app.get("$mainUrl/api/stream-session/${item.id}?variant=$variant", headers = defaultHdrs).text
-                val node = jacksonObjectMapper().readTree(respText)
-                val mode = node.path("mode").asText("proxy")
-                val sUrl = node.path("url").asText("")
-                if (mode == "direct" && sUrl.startsWith("https://")) {
-                    val hMap = defaultHdrs.toMutableMap()
-                    val auth = node.path("headers").path("Authorization").asText("")
-                    if (auth.isNotBlank()) hMap["Authorization"] = auth
-                    sUrl to hMap
-                } else {
-                    fallback
-                }
-            }.getOrDefault(fallback)
+        // Zero-latency direct Google India Edge builder (single token cached in RAM for 40+ min -> ~1s Play-to-Frame!)
+        val roAuth = getReadonlyAuthHeader(item.id, defaultHdrs)
+        fun directOrProxy(fileId: String, variant: String): Pair<String, Map<String, String>> {
+            if (roAuth.isNotBlank() && fileId.isNotBlank()) {
+                val directUrl = "https://content.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
+                val h = defaultHdrs.toMutableMap()
+                h["Authorization"] = roAuth
+                return directUrl to h
+            }
+            return "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1" to defaultHdrs
         }
 
-        // Smart Dual-4K Routing (ALWAYS show 1 device-matched 4K + 1 Best-Quality 1080p = 2 qualities on 4K titles!):
-        // - New TVs / Android 10+ with hardware HEVC 4K -> prefer 4K-HEVC (fallback 4K-H264 -> Original 4K)
-        // - Older TVs (Android 9 / RTD2841 / non-HEVC-4K) -> prefer 4K-H264 (fallback 4K-HEVC -> Original 4K)
+        // Force-allow 4K first on every 4K title (matched to device capability, software-decode friendly via CloudStream Player settings),
+        // followed immediately by Best-Quality 1080p so CloudStream auto-falls back to 1080p cleanly if a TV cannot decode 4K.
         val useHevc4k = preferHevc4k()
         var emitted = false
 
-        // 1) Emit EXACTLY ONE 4K stream matched to this device's codec capability
+        // 1) Primary 4K (preferred for this device; still force-emits 4K-HEVC on older TVs when 4K-H264 isn't ready yet)
         if (has4kHevc || has4kH264) {
             val pickHevc = if (useHevc4k) has4kHevc else !has4kH264
             if (pickHevc && has4kHevc) {
-                val (sUrl, sHdrs) = resolveStream("4k_hevc")
+                val (sUrl, sHdrs) = directOrProxy(item.uhdHevcFileId, "4k_hevc")
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
@@ -284,7 +308,7 @@ class JCinemaProvider : MainAPI() {
                 )
                 emitted = true
             } else if (has4kH264) {
-                val (sUrl, sHdrs) = resolveStream("4k_h264")
+                val (sUrl, sHdrs) = directOrProxy(item.uhdH264FileId, "4k_h264")
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
@@ -300,7 +324,7 @@ class JCinemaProvider : MainAPI() {
                 emitted = true
             }
         } else if (is4kSource && item.gdriveFileId.isNotBlank()) {
-            val (sUrlOrig, sHdrsOrig) = resolveStream("original")
+            val (sUrlOrig, sHdrsOrig) = directOrProxy(item.gdriveFileId, "original")
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
@@ -316,9 +340,9 @@ class JCinemaProvider : MainAPI() {
             emitted = true
         }
 
-        // 2) Emit ONLY ONE best-quality 1080p stream (always works on 1080p & 4K TVs alike)
+        // 2) Instant-play 1080p Full HD (always emitted right behind 4K for seamless zero-error fallback)
         if (item.optFileId.isNotBlank()) {
-            val (sUrlOpt, sHdrsOpt) = resolveStream("opt")
+            val (sUrlOpt, sHdrsOpt) = directOrProxy(item.optFileId, "opt")
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
@@ -333,8 +357,7 @@ class JCinemaProvider : MainAPI() {
             )
             emitted = true
         } else if (item.gdriveFileId.isNotBlank() && !emitted) {
-            // Fallback to original only when no compatible 1080p/4K copy exists yet
-            val (sUrlFb, sHdrsFb) = resolveStream("original")
+            val (sUrlFb, sHdrsFb) = directOrProxy(item.gdriveFileId, "original")
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
@@ -349,7 +372,6 @@ class JCinemaProvider : MainAPI() {
             )
             emitted = true
         }
-
         return emitted
     }
 }

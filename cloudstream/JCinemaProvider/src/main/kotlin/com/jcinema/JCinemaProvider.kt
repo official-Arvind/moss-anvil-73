@@ -3,6 +3,7 @@ package com.jcinema
 import android.media.MediaCodecList
 import android.os.Build
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 
@@ -238,7 +239,25 @@ class JCinemaProvider : MainAPI() {
         val has4kH264 = item.uhdH264FileId.isNotBlank()
         val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fp) || has4kHevc || has4kH264
         val heapMb = (Runtime.getRuntime().maxMemory() / (1024L * 1024L)).coerceAtLeast(64L)
-        val hdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)")
+        val defaultHdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)")
+
+        suspend fun resolveStream(variant: String): Pair<String, Map<String, String>> {
+            val fallback = "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1" to defaultHdrs
+            return runCatching {
+                val respText = app.get("$mainUrl/api/stream-session/${item.id}?variant=$variant", headers = defaultHdrs).text
+                val node = jacksonObjectMapper().readTree(respText)
+                val mode = node.path("mode").asText("proxy")
+                val sUrl = node.path("url").asText("")
+                if (mode == "direct" && sUrl.startsWith("https://")) {
+                    val hMap = defaultHdrs.toMutableMap()
+                    val auth = node.path("headers").path("Authorization").asText("")
+                    if (auth.isNotBlank()) hMap["Authorization"] = auth
+                    sUrl to hMap
+                } else {
+                    fallback
+                }
+            }.getOrDefault(fallback)
+        }
 
         // Smart Dual-4K Routing (ALWAYS show 1 device-matched 4K + 1 Best-Quality 1080p = 2 qualities on 4K titles!):
         // - New TVs / Android 10+ with hardware HEVC 4K -> prefer 4K-HEVC (fallback 4K-H264 -> Original 4K)
@@ -250,45 +269,48 @@ class JCinemaProvider : MainAPI() {
         if (has4kHevc || has4kH264) {
             val pickHevc = if (useHevc4k) has4kHevc else !has4kH264
             if (pickHevc && has4kHevc) {
+                val (sUrl, sHdrs) = resolveStream("4k_hevc")
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
                         name = "J Cinema • HEVC",
-                        url = "$mainUrl/stream/${item.id}?variant=4k_hevc&fullrange=1",
+                        url = sUrl,
                         type = ExtractorLinkType.VIDEO
                     ) {
                         this.quality = Qualities.P2160.value
                         this.referer = mainUrl
-                        this.headers = hdrs
+                        this.headers = sHdrs
                     }
                 )
                 emitted = true
             } else if (has4kH264) {
+                val (sUrl, sHdrs) = resolveStream("4k_h264")
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
                         name = "J Cinema • H.264",
-                        url = "$mainUrl/stream/${item.id}?variant=4k_h264&fullrange=1",
+                        url = sUrl,
                         type = ExtractorLinkType.VIDEO
                     ) {
                         this.quality = Qualities.P2160.value
                         this.referer = mainUrl
-                        this.headers = hdrs
+                        this.headers = sHdrs
                     }
                 )
                 emitted = true
             }
         } else if (is4kSource && item.gdriveFileId.isNotBlank()) {
+            val (sUrlOrig, sHdrsOrig) = resolveStream("original")
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
                     name = "J Cinema • Original",
-                    url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
+                    url = sUrlOrig,
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = Qualities.P2160.value
                     this.referer = mainUrl
-                    this.headers = hdrs
+                    this.headers = sHdrsOrig
                 }
             )
             emitted = true
@@ -296,31 +318,33 @@ class JCinemaProvider : MainAPI() {
 
         // 2) Emit ONLY ONE best-quality 1080p stream (always works on 1080p & 4K TVs alike)
         if (item.optFileId.isNotBlank()) {
+            val (sUrlOpt, sHdrsOpt) = resolveStream("opt")
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
                     name = "J Cinema • Full HD",
-                    url = "$mainUrl/stream/${item.id}?variant=opt&fullrange=1",
+                    url = sUrlOpt,
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = Qualities.P1080.value
                     this.referer = mainUrl
-                    this.headers = hdrs
+                    this.headers = sHdrsOpt
                 }
             )
             emitted = true
         } else if (item.gdriveFileId.isNotBlank() && !emitted) {
             // Fallback to original only when no compatible 1080p/4K copy exists yet
+            val (sUrlFb, sHdrsFb) = resolveStream("original")
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
                     name = "J Cinema • Original",
-                    url = "$mainUrl/stream/${item.id}?variant=original&fullrange=1",
+                    url = sUrlFb,
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = if (is4kSource) Qualities.P2160.value else Qualities.P1080.value
                     this.referer = mainUrl
-                    this.headers = hdrs
+                    this.headers = sHdrsFb
                 }
             )
             emitted = true

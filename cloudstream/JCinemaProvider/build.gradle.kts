@@ -1,7 +1,7 @@
-version = 17
+version = 18
 
 cloudstream {
-    description = "J Cinema — Direct Google 4K & 1080p personal cloud cinema (Android TV + Mobile optimized)"
+    description = "J Cinema — Direct Google 4K & 1080p with silent anti-quota failover (Android TV + Mobile)"
     authors = listOf("Arvind Ji")
     status = 1
     tvTypes = listOf("Movie", "TvSeries", "Anime", "Cartoon", "NSFW")

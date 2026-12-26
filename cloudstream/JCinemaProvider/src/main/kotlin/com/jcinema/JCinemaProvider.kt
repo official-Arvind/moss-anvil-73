@@ -10,6 +10,10 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.IOException
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class JCSubtitle(
@@ -45,6 +49,11 @@ data class JCCatalogResponse(
     @JsonProperty("items") val items: List<JCItem> = emptyList(),
 )
 
+private data class JCRouteInfo(
+    val itemId: String,
+    val variant: String,
+)
+
 class JCinemaProvider : MainAPI() {
     override var mainUrl = "https://hub.rojgardirect.com"
 
@@ -59,9 +68,15 @@ class JCinemaProvider : MainAPI() {
         @Volatile private var cachedCatalog: List<JCItem> = emptyList()
         @Volatile private var cachedCatalogAtMs: Long = 0L
 
+        private val fileRoutes = ConcurrentHashMap<String, JCRouteInfo>()
+        private val quotaBlockedUntilMs = ConcurrentHashMap<String, Long>()
+        private val driveFileIdRegex = Regex("""/drive/v3/files/([^/?#]+)""")
+
         private const val CATALOG_TTL_MS = 60_000L
         private const val AUTH_MIN_SAFETY_MS = 120_000L
         private const val FORCE_REFRESH_COOLDOWN_MS = 15_000L
+        private const val QUOTA_COOLDOWN_MS = 20L * 60_000L
+        private const val TRANSIENT_COOLDOWN_MS = 90_000L
         private val mapper = jacksonObjectMapper()
 
         private val authClient: OkHttpClient by lazy {
@@ -136,8 +151,9 @@ class JCinemaProvider : MainAPI() {
     /**
      * Forces CloudStream's CS3IPlayer to use battle-tested OkHttpDataSource (Conscrypt TLS 1.2/1.3)
      * instead of CronetDataSource (whose QUIC/HTTP3 + disk cache triggers HTTP errors on Android 9 TVs!).
-     * Also attaches a fresh drive.readonly Bearer token, disables OkHttp caching for multi-GB video chunks,
-     * and transparently refreshes + retries once on HTTP 401/403 so Direct Google works through 3-hour movies.
+     * Tries Direct Google first (zero duplicate "(Edge)" UI links). When the read-only viewer service account
+     * hits Google Drive's non-owner HTTP 403 downloadQuotaExceeded (or 401/404/429/5xx/IOException),
+     * silently fails over to the owner-authenticated Cloudflare Worker /stream/ endpoint with zero HTTP errors.
      */
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
         return Interceptor { chain ->
@@ -149,7 +165,60 @@ class JCinemaProvider : MainAPI() {
                 return@Interceptor chain.proceed(origReq)
             }
 
-            val sampleId = lastSampleItemId
+            val fileId = if (isGoogleApis) {
+                driveFileIdRegex.find(origReq.url.encodedPath)?.groupValues?.getOrNull(1)?.let {
+                    runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+                }.orEmpty()
+            } else ""
+            val route = if (fileId.isNotBlank()) fileRoutes[fileId] else null
+
+            fun buildWorkerFallbackReq(base: Request, r: JCRouteInfo): Request {
+                val encId = URLEncoder.encode(r.itemId, "UTF-8")
+                val encVar = URLEncoder.encode(r.variant, "UTF-8")
+                return base.newBuilder()
+                    .url("$mainUrl/stream/$encId?variant=$encVar&fullrange=1")
+                    .removeHeader("Authorization")
+                    .removeHeader("authorization")
+                    .removeHeader("Origin")
+                    .removeHeader("origin")
+                    .header("Referer", mainUrl)
+                    .header("Accept", "*/*")
+                    .header("Accept-Encoding", "identity")
+                    .header("Cache-Control", "no-store")
+                    .header("User-Agent", buildUserAgent())
+                    .build()
+            }
+
+            fun proceedWorkerFallback(r: JCRouteInfo): Response {
+                val fbReq = buildWorkerFallbackReq(origReq, r)
+                var fbResp = chain.proceed(fbReq)
+                if (fbResp.code == 429 || fbResp.code in 500..504) {
+                    fbResp.close()
+                    try { Thread.sleep(300L) } catch (_: InterruptedException) {}
+                    fbResp = chain.proceed(fbReq)
+                }
+                return fbResp
+            }
+
+            fun markCooldown(fid: String, ms: Long) {
+                if (fid.isBlank()) return
+                if (quotaBlockedUntilMs.size > 300) {
+                    val nowTs = System.currentTimeMillis()
+                    val it = quotaBlockedUntilMs.entries.iterator()
+                    while (it.hasNext()) {
+                        if (it.next().value <= nowTs) it.remove()
+                    }
+                    if (quotaBlockedUntilMs.size > 300) quotaBlockedUntilMs.clear()
+                }
+                quotaBlockedUntilMs[fid] = System.currentTimeMillis() + ms
+            }
+
+            val now = System.currentTimeMillis()
+            if (isGoogleApis && route != null && (quotaBlockedUntilMs[fileId] ?: 0L) > now) {
+                return@Interceptor proceedWorkerFallback(route)
+            }
+
+            val sampleId = route?.itemId ?: lastSampleItemId
             val freshAuth = if (isGoogleApis) {
                 fetchReadonlyTokenSync(sampleId, forceRefresh = false)
                     .ifBlank { origReq.header("Authorization").orEmpty() }
@@ -174,15 +243,61 @@ class JCinemaProvider : MainAPI() {
             }
 
             val firstReq = buildCleanReq(origReq, freshAuth)
-            var resp: Response = chain.proceed(firstReq)
+            var resp: Response = try {
+                chain.proceed(firstReq)
+            } catch (ioe: IOException) {
+                if (route != null) {
+                    markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
+                    return@Interceptor proceedWorkerFallback(route)
+                }
+                throw ioe
+            }
 
-            if (isGoogleApis && (resp.code == 401 || resp.code == 403)) {
+            if (isGoogleApis && resp.code == 401) {
                 val renewed = fetchReadonlyTokenSync(sampleId, forceRefresh = true)
                 if (renewed.startsWith("Bearer ")) {
                     resp.close()
-                    resp = chain.proceed(buildCleanReq(origReq, renewed))
+                    resp = try {
+                        chain.proceed(buildCleanReq(origReq, renewed))
+                    } catch (ioe: IOException) {
+                        if (route != null) {
+                            markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
+                            return@Interceptor proceedWorkerFallback(route)
+                        }
+                        throw ioe
+                    }
                 }
-            } else if (resp.code == 429 || resp.code in 500..504) {
+            } else if (isGoogleApis && resp.code == 403) {
+                val errSnippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val isQuotaOrRate = Regex(
+                    """downloadQuotaExceeded|userRateLimitExceeded|rateLimitExceeded|download quota""",
+                    RegexOption.IGNORE_CASE
+                ).containsMatchIn(errSnippet)
+                if (!isQuotaOrRate) {
+                    val renewed = fetchReadonlyTokenSync(sampleId, forceRefresh = true)
+                    if (renewed.startsWith("Bearer ") && renewed != freshAuth) {
+                        resp.close()
+                        resp = try {
+                            chain.proceed(buildCleanReq(origReq, renewed))
+                        } catch (ioe: IOException) {
+                            if (route != null) {
+                                markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
+                                return@Interceptor proceedWorkerFallback(route)
+                            }
+                            throw ioe
+                        }
+                    }
+                }
+            }
+
+            if (route != null && (resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 429 || resp.code >= 500)) {
+                val coolMs = if (resp.code == 429 || resp.code >= 500) TRANSIENT_COOLDOWN_MS else QUOTA_COOLDOWN_MS
+                markCooldown(fileId, coolMs)
+                resp.close()
+                return@Interceptor proceedWorkerFallback(route)
+            }
+
+            if (route == null && (resp.code == 429 || resp.code in 500..504)) {
                 resp.close()
                 try { Thread.sleep(250L) } catch (_: InterruptedException) {}
                 resp = chain.proceed(firstReq)
@@ -445,6 +560,10 @@ class JCinemaProvider : MainAPI() {
         val ua = buildUserAgent()
 
         suspend fun emitDirectOrProxy(label: String, fileId: String, variant: String, quality: Int) {
+            if (fileId.isNotBlank()) {
+                if (fileRoutes.size > 300) fileRoutes.clear()
+                fileRoutes[fileId] = JCRouteInfo(item.id, variant)
+            }
             val sUrl = if (useDirectGoogle && fileId.isNotBlank()) {
                 "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
             } else {

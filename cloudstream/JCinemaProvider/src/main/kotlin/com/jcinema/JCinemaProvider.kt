@@ -6,8 +6,10 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.ConnectionPool
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
@@ -81,11 +83,32 @@ class JCinemaProvider : MainAPI() {
 
         private val authClient: OkHttpClient by lazy {
             app.baseClient.newBuilder()
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionPool(ConnectionPool(1, 20, TimeUnit.SECONDS))
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(8, TimeUnit.SECONDS)
                 .cache(null)
                 .followRedirects(true)
                 .followSslRedirects(true)
+                .build()
+        }
+
+        // Dedicated HTTP/1.1 streaming client:
+        // OkHttp HTTP/2 advertises a 16 MiB Java-heap receive window per stream via Http2Connection$ReaderRunnable,
+        // which OOM-crashes low-RAM Android TVs (TCL 32S6500S = 174 MB heap) inside okio.Segment.<init>!
+        // HTTP/1.1 relies on kernel TCP backpressure instead of Java heap buffering (flat ~KB footprint) while
+        // preserving app.baseClient's Conscrypt TLS 1.2/1.3, DNS settings, bearer refresh, and /stream/ failover.
+        private val videoHttp1Client: OkHttpClient by lazy {
+            app.baseClient.newBuilder()
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .cache(null)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
                 .build()
         }
     }
@@ -149,11 +172,11 @@ class JCinemaProvider : MainAPI() {
     }
 
     /**
-     * Forces CloudStream's CS3IPlayer to use battle-tested OkHttpDataSource (Conscrypt TLS 1.2/1.3)
-     * instead of CronetDataSource (whose QUIC/HTTP3 + disk cache triggers HTTP errors on Android 9 TVs!).
-     * Tries Direct Google first (zero duplicate "(Edge)" UI links). When the read-only viewer service account
-     * hits Google Drive's non-owner HTTP 403 downloadQuotaExceeded (or 401/404/429/5xx/IOException),
-     * silently fails over to the owner-authenticated Cloudflare Worker /stream/ endpoint with zero HTTP errors.
+     * Forces CloudStream's CS3IPlayer onto OkHttpDataSource, then routes ALL video bytes over our dedicated
+     * HTTP/1.1 client (videoHttp1Client) instead of app.baseClient's HTTP/2 client (whose 16 MiB Java-heap
+     * FramingSource buffer OOM-crashes 174 MB Android TVs inside okio.Segment.<init>).
+     * Also skips Cronet/QUIC, handles owner drive.readonly token refresh on 401/403, and silently fails over
+     * to /stream/ on Google 403/404/429/5xx/IOException with zero duplicate "(Edge)" UI links.
      */
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
         return Interceptor { chain ->
@@ -161,8 +184,35 @@ class JCinemaProvider : MainAPI() {
             val host = origReq.url.host.lowercase()
             val isGoogleApis = host.endsWith("googleapis.com")
             val isGoogleUserContent = host.endsWith("googleusercontent.com")
-            if (!isGoogleApis && !isGoogleUserContent) {
+            val isWorkerStream = host == "hub.rojgardirect.com" && origReq.url.encodedPath.startsWith("/stream/")
+            if (!isGoogleApis && !isGoogleUserContent && !isWorkerStream) {
                 return@Interceptor chain.proceed(origReq)
+            }
+
+            fun executeHttp1(req: Request): Response {
+                if (chain.call().isCanceled()) throw IOException("Canceled")
+                return videoHttp1Client.newCall(req).execute()
+            }
+
+            if (isWorkerStream) {
+                val cleanWorkerReq = origReq.newBuilder()
+                    .removeHeader("Authorization")
+                    .removeHeader("authorization")
+                    .removeHeader("Origin")
+                    .removeHeader("origin")
+                    .header("Referer", mainUrl)
+                    .header("Accept", "*/*")
+                    .header("Accept-Encoding", "identity")
+                    .header("Cache-Control", "no-store")
+                    .header("User-Agent", buildUserAgent())
+                    .build()
+                var wResp = executeHttp1(cleanWorkerReq)
+                if (wResp.code == 429 || wResp.code in 500..504) {
+                    wResp.close()
+                    try { Thread.sleep(300L) } catch (_: InterruptedException) {}
+                    wResp = executeHttp1(cleanWorkerReq)
+                }
+                return@Interceptor wResp
             }
 
             val fileId = if (isGoogleApis) {
@@ -191,11 +241,11 @@ class JCinemaProvider : MainAPI() {
 
             fun proceedWorkerFallback(r: JCRouteInfo): Response {
                 val fbReq = buildWorkerFallbackReq(origReq, r)
-                var fbResp = chain.proceed(fbReq)
+                var fbResp = executeHttp1(fbReq)
                 if (fbResp.code == 429 || fbResp.code in 500..504) {
                     fbResp.close()
                     try { Thread.sleep(300L) } catch (_: InterruptedException) {}
-                    fbResp = chain.proceed(fbReq)
+                    fbResp = executeHttp1(fbReq)
                 }
                 return fbResp
             }
@@ -244,9 +294,9 @@ class JCinemaProvider : MainAPI() {
 
             val firstReq = buildCleanReq(origReq, freshAuth)
             var resp: Response = try {
-                chain.proceed(firstReq)
+                executeHttp1(firstReq)
             } catch (ioe: IOException) {
-                if (route != null) {
+                if (route != null && !chain.call().isCanceled()) {
                     markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
                     return@Interceptor proceedWorkerFallback(route)
                 }
@@ -258,9 +308,9 @@ class JCinemaProvider : MainAPI() {
                 if (renewed.startsWith("Bearer ")) {
                     resp.close()
                     resp = try {
-                        chain.proceed(buildCleanReq(origReq, renewed))
+                        executeHttp1(buildCleanReq(origReq, renewed))
                     } catch (ioe: IOException) {
-                        if (route != null) {
+                        if (route != null && !chain.call().isCanceled()) {
                             markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
                             return@Interceptor proceedWorkerFallback(route)
                         }
@@ -268,7 +318,7 @@ class JCinemaProvider : MainAPI() {
                     }
                 }
             } else if (isGoogleApis && resp.code == 403) {
-                val errSnippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val errSnippet = runCatching { resp.peekBody(1024L).string() }.getOrDefault("")
                 val isQuotaOrRate = Regex(
                     """downloadQuotaExceeded|userRateLimitExceeded|rateLimitExceeded|download quota""",
                     RegexOption.IGNORE_CASE
@@ -278,9 +328,9 @@ class JCinemaProvider : MainAPI() {
                     if (renewed.startsWith("Bearer ") && renewed != freshAuth) {
                         resp.close()
                         resp = try {
-                            chain.proceed(buildCleanReq(origReq, renewed))
+                            executeHttp1(buildCleanReq(origReq, renewed))
                         } catch (ioe: IOException) {
-                            if (route != null) {
+                            if (route != null && !chain.call().isCanceled()) {
                                 markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
                                 return@Interceptor proceedWorkerFallback(route)
                             }
@@ -300,7 +350,7 @@ class JCinemaProvider : MainAPI() {
             if (route == null && (resp.code == 429 || resp.code in 500..504)) {
                 resp.close()
                 try { Thread.sleep(250L) } catch (_: InterruptedException) {}
-                resp = chain.proceed(firstReq)
+                resp = executeHttp1(firstReq)
             }
 
             resp

@@ -6,6 +6,11 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.util.concurrent.TimeUnit
 
 data class JCSubtitle(
     @JsonProperty("id") val id: String = "",
@@ -44,48 +49,149 @@ class JCinemaProvider : MainAPI() {
     override var mainUrl = "https://hub.rojgardirect.com"
 
     companion object {
+        private val authLock = Any()
         @Volatile private var cachedAuthHeader: String = ""
-        @Volatile private var cachedAuthExpMs: Long = 0L
-        @Volatile private var directUnavailableUntilMs: Long = 0L
+        // Relative expiry derived from server refresh_after_sec (immune to skewed TV clocks!)
+        @Volatile private var cachedAuthValidUntilMs: Long = 0L
+        @Volatile private var lastAuthFetchMs: Long = 0L
+        @Volatile private var lastSampleItemId: String = ""
+        @Volatile private var lastServerMode: String = "" // "direct" or "proxy"
         @Volatile private var cachedCatalog: List<JCItem> = emptyList()
         @Volatile private var cachedCatalogAtMs: Long = 0L
+
         private const val CATALOG_TTL_MS = 60_000L
-        private const val MIN_TOKEN_REMAINING_MS = 900_000L // Require >= 15 min remaining
+        private const val AUTH_MIN_SAFETY_MS = 120_000L
+        private const val FORCE_REFRESH_COOLDOWN_MS = 15_000L
         private val mapper = jacksonObjectMapper()
+
+        private val authClient: OkHttpClient by lazy {
+            app.baseClient.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .cache(null)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+        }
     }
 
-    private suspend fun getReadonlyAuthHeader(sampleItemId: String, baseHeaders: Map<String, String>): String {
+    private fun buildUserAgent(): String {
+        val heapMb = (Runtime.getRuntime().maxMemory() / (1024L * 1024L)).coerceAtLeast(64L)
+        return "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)"
+    }
+
+    private fun fetchReadonlyTokenSync(sampleItemId: String, forceRefresh: Boolean): String {
+        val id = sampleItemId.ifBlank { lastSampleItemId }
+        if (id.isBlank()) return ""
         val now = System.currentTimeMillis()
-        if (cachedAuthHeader.isNotBlank() && cachedAuthExpMs > now + MIN_TOKEN_REMAINING_MS) {
-            return cachedAuthHeader
-        }
-        if (directUnavailableUntilMs > now) {
-            return ""
-        }
-        return runCatching {
-            val respText = app.get(
-                "$mainUrl/api/stream-session/$sampleItemId?variant=opt",
-                headers = baseHeaders,
-                timeout = 4
-            ).text
-            val node = mapper.readTree(respText)
-            if (node.path("mode").asText("") == "direct") {
-                val auth = node.path("headers").path("Authorization").asText("")
-                val exp = node.path("expires_at").asLong(0L)
-                if (auth.startsWith("Bearer ") && exp > now + 300_000L) {
-                    cachedAuthHeader = auth
-                    cachedAuthExpMs = exp
-                    directUnavailableUntilMs = 0L
-                    return@runCatching auth
+        synchronized(authLock) {
+            val curNow = System.currentTimeMillis()
+            val hasValidCached = cachedAuthHeader.isNotBlank() && curNow < (cachedAuthValidUntilMs - AUTH_MIN_SAFETY_MS)
+            if (!forceRefresh && hasValidCached) return cachedAuthHeader
+            if (forceRefresh && (curNow - lastAuthFetchMs) < FORCE_REFRESH_COOLDOWN_MS && cachedAuthHeader.isNotBlank()) {
+                return cachedAuthHeader
+            }
+
+            val q = if (forceRefresh) "variant=opt&refresh=1" else "variant=opt"
+            val reqUrl = "$mainUrl/api/stream-session/$id?$q"
+            val req = Request.Builder()
+                .url(reqUrl)
+                .header("Accept", "application/json")
+                .header("Cache-Control", "no-store")
+                .header("User-Agent", buildUserAgent())
+                .build()
+
+            repeat(2) { attempt ->
+                try {
+                    authClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string().orEmpty()
+                            val node = mapper.readTree(body)
+                            val mode = node.path("mode").asText("")
+                            lastServerMode = mode
+                            lastAuthFetchMs = System.currentTimeMillis()
+                            if (mode == "direct") {
+                                val auth = node.path("headers").path("Authorization").asText("")
+                                val refreshSec = node.path("refresh_after_sec").asLong(1800L).coerceAtLeast(300L)
+                                if (auth.startsWith("Bearer ")) {
+                                    cachedAuthHeader = auth
+                                    // Track TTL relative to local monotonic-ish fetch time so skewed TV clocks never break auth!
+                                    cachedAuthValidUntilMs = lastAuthFetchMs + (refreshSec * 1000L)
+                                    return auth
+                                }
+                            }
+                            return ""
+                        }
+                    }
+                } catch (_: Throwable) {
+                    if (attempt == 0) {
+                        try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+                    }
                 }
             }
-            directUnavailableUntilMs = now + 180_000L
-            ""
-        }.getOrElse {
-            directUnavailableUntilMs = now + 60_000L
-            ""
+            return if (now < cachedAuthValidUntilMs) cachedAuthHeader else ""
         }
     }
+
+    /**
+     * Forces CloudStream's CS3IPlayer to use battle-tested OkHttpDataSource (Conscrypt TLS 1.2/1.3)
+     * instead of CronetDataSource (whose QUIC/HTTP3 + disk cache triggers HTTP errors on Android 9 TVs!).
+     * Also attaches a fresh drive.readonly Bearer token, disables OkHttp caching for multi-GB video chunks,
+     * and transparently refreshes + retries once on HTTP 401/403 so Direct Google works through 3-hour movies.
+     */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        return Interceptor { chain ->
+            val origReq = chain.request()
+            val host = origReq.url.host.lowercase()
+            val isGoogleApis = host.endsWith("googleapis.com")
+            val isGoogleUserContent = host.endsWith("googleusercontent.com")
+            if (!isGoogleApis && !isGoogleUserContent) {
+                return@Interceptor chain.proceed(origReq)
+            }
+
+            val sampleId = lastSampleItemId
+            val freshAuth = if (isGoogleApis) {
+                fetchReadonlyTokenSync(sampleId, forceRefresh = false)
+                    .ifBlank { origReq.header("Authorization").orEmpty() }
+            } else {
+                ""
+            }
+
+            fun buildCleanReq(base: Request, authHdr: String): Request {
+                val b = base.newBuilder()
+                    .removeHeader("Referer")
+                    .removeHeader("referer")
+                    .removeHeader("Origin")
+                    .removeHeader("origin")
+                    .header("Accept-Encoding", "identity")
+                    .header("Cache-Control", "no-store")
+                    .header("Accept", "*/*")
+                    .header("User-Agent", buildUserAgent())
+                if (isGoogleApis && authHdr.startsWith("Bearer ")) {
+                    b.header("Authorization", authHdr)
+                }
+                return b.build()
+            }
+
+            val firstReq = buildCleanReq(origReq, freshAuth)
+            var resp: Response = chain.proceed(firstReq)
+
+            if (isGoogleApis && (resp.code == 401 || resp.code == 403)) {
+                val renewed = fetchReadonlyTokenSync(sampleId, forceRefresh = true)
+                if (renewed.startsWith("Bearer ")) {
+                    resp.close()
+                    resp = chain.proceed(buildCleanReq(origReq, renewed))
+                }
+            } else if (resp.code == 429 || resp.code in 500..504) {
+                resp.close()
+                try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+                resp = chain.proceed(firstReq)
+            }
+
+            resp
+        }
+    }
+
     override var name = "J Cinema"
     override val hasMainPage = true
     override var lang = "en"
@@ -106,9 +212,14 @@ class JCinemaProvider : MainAPI() {
             !n.contains(".software")
     }
 
-    private fun isKnownWeakTv(): Boolean {
-        val sig = "${Build.HARDWARE} ${Build.BOARD} ${Build.MODEL} ${Build.DEVICE}"
-        return Regex("""RTD2841|TCL.*32S|AFTM|AFTT""", RegexOption.IGNORE_CASE).containsMatchIn(sig)
+    private fun isLowPowerTv(): Boolean {
+        val sig = "${Build.HARDWARE} ${Build.BOARD} ${Build.MODEL} ${Build.DEVICE} ${Build.PRODUCT} ${Build.BRAND} ${Build.MANUFACTURER}"
+        val matchesWeak = Regex(
+            """RTD2841|rtd28|beyondtv|uniontv|percee|TCL.*32S|AFTM|AFTT|mt5862|m7322|aml_s905""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(sig)
+        val heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        return matchesWeak || heapMb < 256L || Build.VERSION.SDK_INT < 29
     }
 
     private fun deviceSupportsHardwareCodec(mime: String, require4k: Boolean): Boolean = runCatching {
@@ -122,12 +233,6 @@ class JCinemaProvider : MainAPI() {
             caps?.isSizeSupported(3840, 2160) == true
         }
     }.getOrDefault(false)
-
-    private fun preferHevc4k(): Boolean {
-        // Older Android 9 and below TVs (e.g. TCL 32S6500S / RTD2841) run H.264 more reliably unless Android 10+ HW 4K HEVC is confirmed
-        if (Build.VERSION.SDK_INT < 29 || isKnownWeakTv()) return false
-        return deviceSupportsHardwareCodec("video/hevc", require4k = true)
-    }
 
     private fun parseGenres(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -154,6 +259,7 @@ class JCinemaProvider : MainAPI() {
         if (!fetched.isNullOrEmpty()) {
             cachedCatalog = fetched
             cachedCatalogAtMs = now
+            if (lastSampleItemId.isBlank()) lastSampleItemId = fetched.first().id
             return fetched
         }
         return cachedCatalog
@@ -318,33 +424,39 @@ class JCinemaProvider : MainAPI() {
         }
         if (item == null) return false
 
+        lastSampleItemId = item.id
+
         item.subtitles.forEach { sub ->
             subtitleCallback.invoke(
                 newSubtitleFile(sub.label.ifBlank { sub.lang }, "$mainUrl/sub/${sub.id}")
             )
         }
 
-        val fp = item.filePath
-        val fpClean = fp.replace(Regex("""4khdhub""", RegexOption.IGNORE_CASE), "")
+        val fpClean = item.filePath.replace(Regex("""4khdhub""", RegexOption.IGNORE_CASE), "")
         val has4kHevc = item.uhdHevcFileId.isNotBlank()
         val has4kH264 = item.uhdH264FileId.isNotBlank()
         val is4kSource = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(fpClean) || has4kHevc || has4kH264
-        val heapMb = (Runtime.getRuntime().maxMemory() / (1024L * 1024L)).coerceAtLeast(64L)
-        val defaultHdrs = mapOf("Accept" to "*/*", "User-Agent" to "CloudStream-ExoPlayer/3.0 (SDK-${Build.VERSION.SDK_INT}; Heap-${heapMb}MB)")
+        val hasOpt = item.optFileId.isNotBlank()
 
-        val roAuth = getReadonlyAuthHeader(item.id, defaultHdrs)
-        val hasDirect = roAuth.isNotBlank()
+        // Pre-warm direct Google readonly token (interceptor also refreshes synchronously on-demand & on 401/403!)
+        val roAuth = fetchReadonlyTokenSync(item.id, forceRefresh = false)
+        // Use Direct Google unless the server explicitly returned mode="proxy" (direct disabled in Admin).
+        val useDirectGoogle = roAuth.startsWith("Bearer ") || lastServerMode != "proxy"
+        val ua = buildUserAgent()
 
-        suspend fun emitStream(label: String, fileId: String, variant: String, quality: Int, direct: Boolean) {
-            val sUrl = if (direct && fileId.isNotBlank()) {
-                "https://content.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
+        suspend fun emitDirectOrProxy(label: String, fileId: String, variant: String, quality: Int) {
+            val sUrl = if (useDirectGoogle && fileId.isNotBlank()) {
+                "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
             } else {
                 "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1"
             }
-            val sHdrs = if (direct && fileId.isNotBlank()) {
-                defaultHdrs.toMutableMap().apply { put("Authorization", roAuth) }
-            } else {
-                defaultHdrs
+            val sHdrs = buildMap {
+                put("Accept", "*/*")
+                put("Accept-Encoding", "identity")
+                put("User-Agent", ua)
+                if (useDirectGoogle && roAuth.startsWith("Bearer ")) {
+                    put("Authorization", roAuth)
+                }
             }
             callback.invoke(
                 newExtractorLink(
@@ -354,60 +466,47 @@ class JCinemaProvider : MainAPI() {
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.quality = quality
-                    this.referer = if (direct) "" else mainUrl
+                    this.referer = if (useDirectGoogle) "" else mainUrl
                     this.headers = sHdrs
                 }
             )
         }
 
-        val useHevc4k = preferHevc4k()
-        var emitted = false
-        val primary4kSpec: Triple<String, String, String>? = when {
-            has4kHevc && useHevc4k -> Triple("J Cinema • 4K HEVC", item.uhdHevcFileId, "4k_hevc")
-            has4kH264 -> Triple("J Cinema • 4K H.264", item.uhdH264FileId, "4k_h264")
-            is4kSource && useHevc4k && item.gdriveFileId.isNotBlank() -> Triple("J Cinema • 4K Original", item.gdriveFileId, "original")
-            else -> null
-        }
+        // Strict hardware 4K gating:
+        // Low-RAM / Android <= 9 / 1080p-max TVs (e.g. TCL 32S6500S / RTD2841) CANNOT hardware-decode 3840x2160
+        // H.264 High@L5.1 (18-35 Mbps) — emitting 4K causes extreme lag, slow/jittery frames, and stutter!
+        val lowPower = isLowPowerTv()
+        val supports4kHevc = !lowPower && deviceSupportsHardwareCodec("video/hevc", require4k = true)
+        val supports4kH264 = !lowPower && deviceSupportsHardwareCodec("video/avc", require4k = true)
 
-        // 1) Primary fast-start Direct Google Edge links (~1s play-to-frame)
-        if (primary4kSpec != null) {
-            val (lbl, fid, vr) = primary4kSpec
-            emitStream(lbl, fid, vr, Qualities.P2160.value, direct = hasDirect)
+        var emitted = false
+
+        // 1) For capable 4K phones / modern Android TV 10+ devices, emit hardware-supported 4K Direct Google stream
+        if (supports4kHevc && has4kHevc) {
+            emitDirectOrProxy("J Cinema • 4K HEVC", item.uhdHevcFileId, "4k_hevc", Qualities.P2160.value)
+            emitted = true
+        } else if (supports4kH264 && has4kH264) {
+            emitDirectOrProxy("J Cinema • 4K H.264", item.uhdH264FileId, "4k_h264", Qualities.P2160.value)
+            emitted = true
+        } else if (supports4kHevc && is4kSource && item.gdriveFileId.isNotBlank() && !has4kH264) {
+            emitDirectOrProxy("J Cinema • 4K Original", item.gdriveFileId, "original", Qualities.P2160.value)
             emitted = true
         }
 
-        if (item.optFileId.isNotBlank()) {
-            emitStream("J Cinema • Full HD", item.optFileId, "opt", Qualities.P1080.value, direct = hasDirect)
+        // 2) Always emit smooth, hardware-decoded 1080p H.264 High@L4.1 FastStart MP4 (Direct Google — NO Edge clones!)
+        if (hasOpt) {
+            emitDirectOrProxy("J Cinema • Full HD", item.optFileId, "opt", Qualities.P1080.value)
             emitted = true
         } else if (item.gdriveFileId.isNotBlank() && !emitted) {
-            emitStream(
+            emitDirectOrProxy(
                 "J Cinema • Original",
                 item.gdriveFileId,
                 "original",
-                if (is4kSource) Qualities.P2160.value else Qualities.P1080.value,
-                direct = hasDirect
+                if (!lowPower && is4kSource) Qualities.P2160.value else Qualities.P1080.value
             )
             emitted = true
         }
 
-        // 2) Non-expiring Cloudflare Edge proxy backups (auto-refreshes OAuth so >55-min movies NEVER die with HTTP 401!)
-        if (hasDirect) {
-            if (primary4kSpec != null) {
-                val (lbl, fid, vr) = primary4kSpec
-                emitStream("$lbl (Edge)", fid, vr, Qualities.P2160.value, direct = false)
-            }
-            if (item.optFileId.isNotBlank()) {
-                emitStream("J Cinema • Full HD (Edge)", item.optFileId, "opt", Qualities.P1080.value, direct = false)
-            } else if (item.gdriveFileId.isNotBlank() && primary4kSpec == null) {
-                emitStream(
-                    "J Cinema • Original (Edge)",
-                    item.gdriveFileId,
-                    "original",
-                    if (is4kSource) Qualities.P2160.value else Qualities.P1080.value,
-                    direct = false
-                )
-            }
-        }
         return emitted
     }
 }

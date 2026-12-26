@@ -1,7 +1,7 @@
-version = 16
+version = 17
 
 cloudstream {
-    description = "J Cinema — Stream your private 4K & 1080p Cloudflare Edge Google Drive library"
+    description = "J Cinema — Direct Google 4K & 1080p personal cloud cinema (Android TV + Mobile optimized)"
     authors = listOf("Arvind Ji")
     status = 1
     tvTypes = listOf("Movie", "TvSeries", "Anime", "Cartoon", "NSFW")

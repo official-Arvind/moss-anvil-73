@@ -316,7 +316,10 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
             sys.exit(res.returncode)
         return
 
-    # === PROFILE 3: 1080p Full HD (Best Quality) (Universal Best-Quality 1080p) ===
+    # === PROFILE 3: 1080p Full HD (TV-Smooth Universal Master, <= 10 Mbps) ===
+    src_size = src_path.stat().st_size if src_path.exists() else 0
+    src_dur = float(info.get("duration") or 0.0)
+    est_bps = (src_size * 8.0 / src_dur) if src_dur > 0 else 0.0
     can_copy_1080 = (
         ss is None
         and info.get("codec") == "h264"
@@ -324,14 +327,15 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         and not hdr
         and 0 < info.get("width", 0) <= 1920
         and 0 < info.get("height", 0) <= 1080
-        and info.get("level", 41) <= 42
+        and info.get("level", 41) <= 41
+        and 0 < est_bps <= 12_000_000
     )
     if can_copy_1080:
-        print("FAST-PATH [1080p]: Source is already clean 8-bit H.264 1080p SDR -> lossless remux (-c:v copy)!", flush=True)
+        print("FAST-PATH [1080p]: Source is already clean 8-bit H.264 1080p SDR (<=12 Mbps) -> lossless remux (-c:v copy)!", flush=True)
         cmd = [
             "ffmpeg", "-hide_banner", "-y", "-nostdin", "-threads", "0",
             "-i", str(src_path), "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
-            "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "320k",
+            "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "256k",
             "-movflags", movflags, str(dst_path),
         ]
         res = run(cmd, check=False)
@@ -354,11 +358,11 @@ def encode_profile(src_path: pathlib.Path, dst_path: pathlib.Path, profile: str 
         "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-sn",
         "-vf", vf,
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.1",
-        "-preset", "faster", "-crf", "16",
-        "-maxrate", "22M", "-bufsize", "44M",
+        "-preset", "faster", "-crf", "18",
+        "-maxrate", "10M", "-bufsize", "20M",
         "-x264-params", "aq-mode=2:bframes=2:ref=2",
         "-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-g", "72", "-keyint_min", "48",
-        "-c:a", "aac", "-ac", "2", "-b:a", "320k",
+        "-c:a", "aac", "-ac", "2", "-b:a", "256k",
         "-movflags", movflags, str(dst_path),
     ]
     res = run(cmd, check=False)

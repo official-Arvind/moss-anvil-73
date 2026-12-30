@@ -85,6 +85,20 @@ class JCinemaProvider : MainAPI() {
         )
         private val fourKHubRegex = Regex("""4khdhub""", RegexOption.IGNORE_CASE)
         private val uhdRegex = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE)
+        private val smartTagRules: List<Pair<String, Regex>> = listOf(
+            "Marvel" to Regex("""\b(marvel|avengers|iron man|spider[- ]?man|thor|captain america|loki|deadpool|wolverine|guardians of the galaxy|doctor strange|black panther|ant[- ]?man|shang[- ]?chi|eternals|hulk|venom|daredevil|punisher|moon knight|wandavision|visionquest|hawkeye|ms\.?\s*marvel|she[- ]?hulk|agatha|x[- ]?men|fantastic four|thunderbolts|blade|echo|secret invasion|falcon|winter soldier)\b""", RegexOption.IGNORE_CASE),
+            "DC" to Regex("""\b(dc\b|batman|dark knight|joker|superman|man of steel|wonder woman|aquaman|the flash|flash\b|shazam|justice league|suicide squad|peacemaker|the penguin|penguin\b|green lantern|gotham|harley quinn|blue beetle|black adam|supergirl|smallville|arrow\b)\b""", RegexOption.IGNORE_CASE),
+            "Star Wars" to Regex("""\b(star wars|mandalorian|andor|ahsoka|obi[- ]?wan|boba fett|clone wars|acolyte|bad batch|rogue one)\b""", RegexOption.IGNORE_CASE),
+            "South Cinema" to Regex("""\b(telugu|tamil|malayalam|kannada|pushpa|baahubali|bahubali|rrr|kgf|k\.g\.f|salaar|kalki|devara|vikram|leo\b|jailer|kantara|sita ramam|aakasamlo|sardar|hi nanna|dasara|hanu[- ]?man|maharaja|ponniyin|kaithi|master\b|beast\b|varisu|og\b|uppukappurambu|uppu kappurambu|vinaya vidheya|ustad hotel)\b""", RegexOption.IGNORE_CASE),
+            "Anime" to Regex("""\b(anime|naruto|one piece|attack on titan|demon slayer|kimetsu|jujutsu kaisen|solo leveling|dragon ball|death note|bleach|chainsaw man|hunter x hunter|my hero academia|shin[- ]?chan|doraemon|spy x family|vinland saga|blue lock|frieren|dandadan|kaiju no)""", RegexOption.IGNORE_CASE),
+            "Wizarding World" to Regex("""\b(harry potter|fantastic beasts|hogwarts|dumbledore)\b""", RegexOption.IGNORE_CASE),
+            "Fast & Furious" to Regex("""\b(fast\s*&\s*furious|fast and furious|fast x|hobbs\s*&\s*shaw|tokyo drift|f9\b)\b""", RegexOption.IGNORE_CASE),
+            "John Wick" to Regex("""\b(john wick|ballerina)\b""", RegexOption.IGNORE_CASE)
+        )
+        private val universeTags = setOf(
+            "marvel", "dc", "star wars", "south cinema", "anime",
+            "wizarding world", "fast & furious", "john wick"
+        )
 
         private const val CATALOG_TTL_MS = 120_000L
         private const val AUTH_MIN_SAFETY_MS = 120_000L
@@ -428,6 +442,23 @@ class JCinemaProvider : MainAPI() {
         return trimmed.split(",").map { it.trim() }.filter { it.isNotBlank() }
     }
 
+    private fun inferSmartTags(title: String, filePath: String = ""): List<String> {
+        val hay = "$title $filePath"
+        return smartTagRules.mapNotNull { (tag, rx) -> if (rx.containsMatchIn(hay)) tag else null }
+    }
+
+    private fun itemAllTags(rawGenres: String?, title: String, filePath: String = ""): List<String> {
+        val base = parseGenres(rawGenres).filterNot {
+            val l = it.trim().lowercase()
+            l == "nsfw" || l == "18+" || l == "adult"
+        }.toMutableList()
+        val seen = base.map { it.lowercase() }.toMutableSet()
+        for (t in inferSmartTags(title, filePath)) {
+            if (seen.add(t.lowercase())) base.add(t)
+        }
+        return base
+    }
+
     private suspend fun fetchCatalog(forceFresh: Boolean = false): List<JCItem> {
         val now = System.currentTimeMillis()
         val wantsNsfw = isAdultAllowedInCloudStream()
@@ -489,9 +520,11 @@ class JCinemaProvider : MainAPI() {
             .sortedWith(compareByDescending<Map.Entry<String, List<JCItem>>> { it.value.first().year }.thenBy { it.key })
 
         val lists = mutableListOf<HomePageList>()
-        val perRowLimit = if (lowPower) 20 else Int.MAX_VALUE
-        if (movies.isNotEmpty()) {
-            lists.add(HomePageList("Latest Movies", movies.take(perRowLimit).map { toMovieCard(it) }))
+        val perRowLimit = 12
+        val latestMovies = movies.take(perRowLimit)
+        val latestMovieIds = latestMovies.map { it.id }.toSet()
+        if (latestMovies.isNotEmpty()) {
+            lists.add(HomePageList("Latest Movies", latestMovies.map { toMovieCard(it) }))
         }
         if (seriesMap.isNotEmpty()) {
             lists.add(HomePageList("TV Series", seriesMap.take(perRowLimit).map { (name, eps) -> toSeriesCard(name, eps) }))
@@ -501,25 +534,26 @@ class JCinemaProvider : MainAPI() {
             val fpClean = m.filePath.replace(fourKHubRegex, "")
             uhdRegex.containsMatchIn(fpClean) || m.uhdH264FileId.isNotBlank() || m.uhdHevcFileId.isNotBlank()
         }
-        if (uhdMovies.isNotEmpty()) {
-            lists.add(HomePageList("4K Ultra HD", uhdMovies.take(perRowLimit).map { toMovieCard(it) }))
+        val uhdDeduped = uhdMovies.filterNot { it.id in latestMovieIds }
+        val uhdRow = if (uhdDeduped.size >= 3) uhdDeduped else uhdMovies
+        if (uhdRow.isNotEmpty()) {
+            lists.add(HomePageList("4K Ultra HD", uhdRow.take(perRowLimit).map { toMovieCard(it) }))
         }
 
-        // Surface ALL catalog tags (Bollywood, Hollywood, K-Drama, Anime, Cartoon, Animation, etc.)
-        // on both phones and smart TVs in the same priority order as the website.
-        // On low-RAM TVs, cap each carousel row at 20 items to keep RecyclerView/bitmap footprint bounded.
+        // Netflix-style curated Home rows matching the web UI:
+        // cap at 12 items/row, max 8 genre/franchise rows, min 3 items (1 for universe smart tags).
         val tagBuckets = linkedMapOf<String, LinkedHashMap<String, SearchResponse>>()
         val tagDisplayNames = linkedMapOf<String, String>()
         val priorityTags = listOf(
-            "Bollywood", "Hollywood", "K-Drama", "Anime", "Cartoon", "Animation",
-            "Action", "Comedy", "Horror", "Sci-Fi", "Thriller", "Crime",
-            "Mystery", "Adventure", "Drama", "Fantasy", "History", "Biography",
-            "Sport", "War", "NSFW"
+            "Marvel", "DC", "Star Wars", "South Cinema", "Anime",
+            "Wizarding World", "Fast & Furious", "John Wick",
+            "Bollywood", "Hollywood", "K-Drama", "Cartoon",
+            "Action", "Sci-Fi", "Thriller", "Comedy", "Horror", "Crime", "Drama"
         )
         val duplicateRows = setOf("web series", "series", "nsfw", "18+", "adult")
         for (m in movies) {
             val card = toMovieCard(m)
-            for (g in parseGenres(m.genres)) {
+            for (g in itemAllTags(m.genres, m.title, m.filePath)) {
                 val key = g.trim().lowercase()
                 if (key.isEmpty() || key in duplicateRows) continue
                 tagDisplayNames.putIfAbsent(key, g.trim())
@@ -529,7 +563,7 @@ class JCinemaProvider : MainAPI() {
         for ((showName, eps) in seriesMap) {
             val first = eps.first()
             val card = toSeriesCard(showName, eps)
-            for (g in parseGenres(first.genres)) {
+            for (g in itemAllTags(first.genres, showName, first.filePath)) {
                 val key = g.trim().lowercase()
                 if (key.isEmpty() || key in duplicateRows) continue
                 tagDisplayNames.putIfAbsent(key, g.trim())
@@ -540,12 +574,15 @@ class JCinemaProvider : MainAPI() {
         val priorityKeys = priorityTags.map { it.lowercase() }
         val orderedKeys = priorityKeys.filter { tagBuckets.containsKey(it) } +
             tagBuckets.keys.filter { it !in priorityKeys }.sorted()
+        var addedRows = 0
         for (key in orderedKeys) {
-            val cards = tagBuckets[key]?.values?.take(perRowLimit)?.toList()
+            if (addedRows >= 8) break
+            val allCards = tagBuckets[key]?.values?.toList().orEmpty()
+            val minNeeded = if (key in universeTags) 1 else 3
+            if (allCards.size < minNeeded) continue
             val label = tagDisplayNames[key] ?: key
-            if (!cards.isNullOrEmpty()) {
-                lists.add(HomePageList(label, cards))
-            }
+            lists.add(HomePageList(label, allCards.take(perRowLimit)))
+            addedRows++
         }
 
         if (adultAllowed && nsfwItems.isNotEmpty()) {

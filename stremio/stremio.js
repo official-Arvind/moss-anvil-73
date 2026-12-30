@@ -10,11 +10,18 @@ const STREMIO_CORS = {
 };
 
 const STREMIO_GENRES = [
+  "Marvel",
+  "DC",
+  "Star Wars",
+  "South Cinema",
+  "Anime",
+  "Wizarding World",
+  "Fast & Furious",
+  "John Wick",
   "Hollywood",
   "Bollywood",
   "South Indian",
   "Cartoon",
-  "Anime",
   "K-Drama",
   "Action",
   "Adventure",
@@ -28,8 +35,44 @@ const STREMIO_GENRES = [
   "Animation",
   "Web Series",
   "Documentary",
-  "NSFW",
 ];
+
+const SMART_TAG_RULES = [
+  ["Marvel", /\b(marvel|avengers|iron man|spider[- ]?man|thor|captain america|loki|deadpool|wolverine|guardians of the galaxy|doctor strange|black panther|ant[- ]?man|shang[- ]?chi|eternals|hulk|venom|daredevil|punisher|moon knight|wandavision|visionquest|hawkeye|ms\.?\s*marvel|she[- ]?hulk|agatha|x[- ]?men|fantastic four|thunderbolts|blade|echo|secret invasion|falcon|winter soldier)\b/i],
+  ["DC", /\b(dc\b|batman|dark knight|joker|superman|man of steel|wonder woman|aquaman|the flash|flash\b|shazam|justice league|suicide squad|peacemaker|the penguin|penguin\b|green lantern|gotham|harley quinn|blue beetle|black adam|supergirl|smallville|arrow\b)\b/i],
+  ["Star Wars", /\b(star wars|mandalorian|andor|ahsoka|obi[- ]?wan|boba fett|clone wars|acolyte|bad batch|rogue one)\b/i],
+  ["South Cinema", /\b(telugu|tamil|malayalam|kannada|pushpa|baahubali|bahubali|rrr|kgf|k\.g\.f|salaar|kalki|devara|vikram|leo\b|jailer|kantara|sita ramam|aakasamlo|sardar|hi nanna|dasara|hanu[- ]?man|maharaja|ponniyin|kaithi|master\b|beast\b|varisu|og\b|uppukappurambu|uppu kappurambu|vinaya vidheya|ustad hotel)\b/i],
+  ["Anime", /\b(anime|naruto|one piece|attack on titan|demon slayer|kimetsu|jujutsu kaisen|solo leveling|dragon ball|death note|bleach|chainsaw man|hunter x hunter|my hero academia|shin[- ]?chan|doraemon|spy x family|vinland saga|blue lock|frieren|dandadan|kaiju no)/i],
+  ["Wizarding World", /\b(harry potter|fantastic beasts|hogwarts|dumbledore)\b/i],
+  ["Fast & Furious", /\b(fast\s*&\s*furious|fast and furious|fast x|hobbs\s*&\s*shaw|tokyo drift|f9\b)\b/i],
+  ["John Wick", /\b(john wick|ballerina)\b/i],
+];
+
+function inferSmartTags(title, pathOrFile = "") {
+  const hay = `${title || ""} ${pathOrFile || ""}`;
+  const out = [];
+  for (const [tag, rx] of SMART_TAG_RULES) {
+    if (rx.test(hay)) out.push(tag);
+  }
+  return out;
+}
+
+function itemAllTags(genresRaw, title = "", filePath = "") {
+  const base = parseGenres(genresRaw).filter((g) => !/^(nsfw|18\+|adult)$/i.test(String(g).trim()));
+  const seen = new Set(base.map((x) => String(x).toLowerCase()));
+  for (const t of inferSmartTags(title, filePath)) {
+    if (!seen.has(t.toLowerCase())) {
+      base.push(t);
+      seen.add(t.toLowerCase());
+    }
+  }
+  return base;
+}
+
+function isUhdItem(item) {
+  const fp = String(item?.file_path || "").replace(/4khdhub/gi, "");
+  return /\b(2160p|4k|uhd)\b/i.test(fp) || !!item?.uhd_h264_file_id || !!item?.uhd_hevc_file_id;
+}
 
 function sJson(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: STREMIO_CORS });
@@ -79,11 +122,16 @@ function parseQualityBadges(filePath = "") {
   return badges;
 }
 
-function matchesStremioFilter(genres, catId, genreFilter) {
+function matchesStremioFilter(genres, catId, genreFilter, item = null) {
   const low = genres.map((g) => String(g).toLowerCase());
+  if (catId === "jcinema-4k" && !(item && isUhdItem(item))) return false;
+  if (catId === "jcinema-marvel" && !low.includes("marvel")) return false;
+  if (catId === "jcinema-dc" && !low.includes("dc")) return false;
+  if (catId === "jcinema-star-wars" && !low.includes("star wars")) return false;
+  if (catId === "jcinema-south" && !low.includes("south cinema") && !low.includes("south indian")) return false;
   if (catId === "jcinema-nsfw" && !low.includes("nsfw") && !low.includes("18+") && !low.includes("adult")) return false;
   if (catId === "jcinema-hollywood" && !low.includes("hollywood")) return false;
-  if (catId === "jcinema-bollywood" && !low.includes("bollywood") && !low.includes("south indian")) return false;
+  if (catId === "jcinema-bollywood" && !low.includes("bollywood") && !low.includes("south indian") && !low.includes("south cinema")) return false;
   if (catId === "jcinema-cartoon" && !low.includes("cartoon") && !low.includes("animation")) return false;
   if (catId === "jcinema-anime" && !low.includes("anime")) return false;
   if (genreFilter) {
@@ -183,9 +231,9 @@ export async function handleStremio(request, env, url, subPath, token) {
   if (subPath === "/manifest.json" || subPath === "/") {
     return sJson({
       id: "com.rojgardirect.jcinema",
-      version: "6.2.0",
+      version: "6.3.0",
       name: "J Cinema",
-      description: "Private 4K UHD & 1080p Personal Cloud Cinema — Hollywood, Bollywood, Cartoon, Anime & Series powered by Cloudflare Edge",
+      description: "4K UHD & 1080p Cloud Cinema — Marvel, DC, Star Wars, South Cinema, Anime, Hollywood, Bollywood & Series. Legal/DMCA: hub.rojgardirect.com/dmca · dmca@rojgardirect.com",
       logo: `${origin}/logo.svg`,
       background: `${origin}/logo.svg`,
       resources: ["catalog", "meta", "stream"],
@@ -232,6 +280,30 @@ export async function handleStremio(request, env, url, subPath, token) {
         },
         {
           type: "movie",
+          id: "jcinema-4k",
+          name: "J Cinema • 4K Ultra HD",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "movie",
+          id: "jcinema-marvel",
+          name: "J Cinema • Marvel",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "movie",
+          id: "jcinema-dc",
+          name: "J Cinema • DC",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "movie",
+          id: "jcinema-south",
+          name: "J Cinema • South Cinema",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "movie",
           id: "jcinema-anime",
           name: "J Cinema • Anime",
           extra: [{ name: "skip", isRequired: false }],
@@ -269,10 +341,10 @@ export async function handleStremio(request, env, url, subPath, token) {
     if (type === "movie") {
       const metas = items
         .filter((x) => x.media_type === "movie")
-        .filter((x) => matchesStremioFilter(parseGenres(x.genres), catId, genreFilter))
+        .filter((x) => matchesStremioFilter(itemAllTags(x.genres, x.title, x.file_path), catId, genreFilter, x))
         .filter((x) => {
           if (!search) return true;
-          const hay = `${x.title || ""} ${x.year || ""} ${parseGenres(x.genres).join(" ")} ${x.imdb_id || ""}`.toLowerCase();
+          const hay = `${x.title || ""} ${x.year || ""} ${itemAllTags(x.genres, x.title, x.file_path).join(" ")} ${x.imdb_id || ""}`.toLowerCase();
           return hay.includes(search);
         })
         .sort((a, b) => (Number(b.year || 0) - Number(a.year || 0)) || String(a.title || "").localeCompare(String(b.title || "")))
@@ -290,7 +362,7 @@ export async function handleStremio(request, env, url, subPath, token) {
             description: x.overview || undefined,
             releaseInfo: x.year ? String(x.year) : undefined,
             imdbRating: x.rating ? String(Number(x.rating).toFixed(1)) : undefined,
-            genres: parseGenres(x.genres),
+            genres: itemAllTags(x.genres, x.title, x.file_path),
           };
         });
       return sJson({ metas });
@@ -308,7 +380,7 @@ export async function handleStremio(request, env, url, subPath, token) {
           overview: ep.overview || "",
           year: ep.year || 0,
           rating: ep.rating || 0,
-          genres: parseGenres(ep.genres),
+          genres: itemAllTags(ep.genres, ep.show_name || ep.title, ep.file_path),
         });
       } else {
         const s = showsMap.get(key);

@@ -18,7 +18,7 @@ jobs:
           path: _priv
           sparse-checkout: scripts
       - name: Install rclone
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+        run: curl -fsSL --retry 3 https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q /tmp/rclone.zip -d /tmp && sudo mv /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && sudo chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone.zip /tmp/rclone-*-linux-amd64
       - name: Restore rclone config
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}

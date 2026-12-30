@@ -925,7 +925,7 @@ class JCinemaProvider : MainAPI() {
                 .sortedWith(compareByDescending<Map.Entry<String, List<JCItem>>> { it.value.first().year }.thenBy { it.key })
                 .forEach { (sn, eps) -> nsfwCards.add(newTvSeriesSearchResponse(sn, "$mainUrl/jc/series/${URLEncoder.encode(sn, "UTF-8")}", TvType.NSFW) { this.posterUrl = eps.first().poster.ifBlank { null }; this.year = if (eps.first().year > 0) eps.first().year else null }) }
             if (nsfwCards.isNotEmpty()) {
-                lists.add(HomePageList("NSFW", nsfwCards.take(perRowLimit)))
+                lists.add(HomePageList("NSFW (${nsfwCards.size})", nsfwCards))
             }
         }
 

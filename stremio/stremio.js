@@ -122,16 +122,19 @@ function parseQualityBadges(filePath = "") {
 
 function matchesStremioFilter(genres, catId, genreFilter, item = null) {
   const low = genres.map((g) => String(g).toLowerCase());
-  if (catId === "jcinema-4k" && !(item && isUhdItem(item))) return false;
-  if (catId === "jcinema-marvel" && !low.includes("marvel")) return false;
-  if (catId === "jcinema-dc" && !low.includes("dc")) return false;
-  if (catId === "jcinema-star-wars" && !low.includes("star wars")) return false;
-  if (catId === "jcinema-south" && !low.includes("south indian")) return false;
-  if (catId === "jcinema-nsfw" && !low.includes("nsfw") && !low.includes("18+") && !low.includes("adult")) return false;
-  if (catId === "jcinema-hollywood" && !low.includes("hollywood")) return false;
-  if (catId === "jcinema-bollywood" && !low.includes("bollywood") && !low.includes("south indian")) return false;
-  if (catId === "jcinema-cartoon" && !low.includes("cartoon") && !low.includes("animation")) return false;
-  if (catId === "jcinema-anime" && !low.includes("anime")) return false;
+  const normCat = String(catId || "").replace(/^jcinema-series-/, "jcinema-");
+  if (normCat === "jcinema-4k" && !(item && isUhdItem(item))) return false;
+  if (normCat === "jcinema-marvel" && !low.includes("marvel")) return false;
+  if (normCat === "jcinema-dc" && !low.includes("dc")) return false;
+  if (normCat === "jcinema-star-wars" && !low.includes("star wars")) return false;
+  if (normCat === "jcinema-wizarding" && !low.includes("wizarding world")) return false;
+  if (normCat === "jcinema-kdrama" && !low.includes("k-drama")) return false;
+  if (normCat === "jcinema-south" && !low.includes("south indian")) return false;
+  if (normCat === "jcinema-nsfw" && !low.includes("nsfw") && !low.includes("18+") && !low.includes("adult")) return false;
+  if (normCat === "jcinema-hollywood" && !low.includes("hollywood")) return false;
+  if (normCat === "jcinema-bollywood" && !low.includes("bollywood") && !low.includes("south indian")) return false;
+  if (normCat === "jcinema-cartoon" && !low.includes("cartoon") && !low.includes("animation")) return false;
+  if (normCat === "jcinema-anime" && !low.includes("anime")) return false;
   if (genreFilter) {
     const gf = genreFilter.toLowerCase().trim();
     if (!low.some((g) => g === gf || g.includes(gf))) return false;
@@ -225,11 +228,25 @@ export async function handleStremio(request, env, url, subPath, token) {
     return sJson({ error: "Unauthorized Stremio token. Copy your private install URL from J Cinema Admin." }, 401);
   }
 
+  const allCatalogItems = await getStremioCatalogItems(env);
+
   // 1. manifest.json
   if (subPath === "/manifest.json" || subPath === "/") {
+    const dynTagSet = new Set(STREMIO_GENRES.map((g) => g.toLowerCase()));
+    const dynGenres = [...STREMIO_GENRES];
+    for (const it of allCatalogItems) {
+      for (const t of itemAllTags(it.genres, it.show_name || it.title, it.file_path)) {
+        const tl = String(t || "").trim().toLowerCase();
+        if (!tl || tl === "nsfw" || tl === "18+" || tl === "adult" || tl === "web series" || tl === "series") continue;
+        if (!dynTagSet.has(tl)) {
+          dynTagSet.add(tl);
+          dynGenres.push(String(t).trim());
+        }
+      }
+    }
     return sJson({
       id: "com.rojgardirect.jcinema",
-      version: "6.3.0",
+      version: "6.4.0",
       name: "J Cinema",
       description: "4K UHD & 1080p Cloud Cinema — Marvel, DC, Star Wars, South Cinema, Anime, Hollywood, Bollywood & Series. Legal/DMCA: hub.rojgardirect.com/dmca · dmca@rojgardirect.com",
       logo: `${origin}/logo.svg`,
@@ -243,7 +260,7 @@ export async function handleStremio(request, env, url, subPath, token) {
           id: "jcinema-movies",
           name: "J Cinema Movies",
           extra: [
-            { name: "genre", isRequired: false, options: STREMIO_GENRES },
+            { name: "genre", isRequired: false, options: dynGenres },
             { name: "search", isRequired: false },
             { name: "skip", isRequired: false },
           ],
@@ -253,7 +270,7 @@ export async function handleStremio(request, env, url, subPath, token) {
           id: "jcinema-series",
           name: "J Cinema Series",
           extra: [
-            { name: "genre", isRequired: false, options: STREMIO_GENRES },
+            { name: "genre", isRequired: false, options: dynGenres },
             { name: "search", isRequired: false },
             { name: "skip", isRequired: false },
           ],
@@ -302,8 +319,38 @@ export async function handleStremio(request, env, url, subPath, token) {
         },
         {
           type: "movie",
+          id: "jcinema-kdrama",
+          name: "J Cinema • K-Drama",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "movie",
+          id: "jcinema-wizarding",
+          name: "J Cinema • Wizarding World",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "movie",
           id: "jcinema-anime",
           name: "J Cinema • Anime",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "series",
+          id: "jcinema-series-marvel",
+          name: "J Cinema Series • Marvel",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "series",
+          id: "jcinema-series-star-wars",
+          name: "J Cinema Series • Star Wars",
+          extra: [{ name: "skip", isRequired: false }],
+        },
+        {
+          type: "series",
+          id: "jcinema-series-kdrama",
+          name: "J Cinema Series • K-Drama",
           extra: [{ name: "skip", isRequired: false }],
         },
       ],
@@ -315,7 +362,7 @@ export async function handleStremio(request, env, url, subPath, token) {
     });
   }
 
-  const items = await getStremioCatalogItems(env);
+  const items = allCatalogItems;
 
   // 2. catalog/:type/:id(.json | /extra.json)
   const catMatch = subPath.match(/^\/catalog\/(movie|series)\/([^/]+?)(?:\/([^/]+))?\.json$/);
@@ -346,7 +393,7 @@ export async function handleStremio(request, env, url, subPath, token) {
           return hay.includes(search);
         })
         .sort((a, b) => (Number(b.year || 0) - Number(a.year || 0)) || String(a.title || "").localeCompare(String(b.title || "")))
-        .slice(skip, skip + 100)
+        .slice(skip, skip + 500)
         .map((x) => {
           const hasImdb = x.imdb_id && x.imdb_id.startsWith("tt");
           return {
@@ -395,7 +442,7 @@ export async function handleStremio(request, env, url, subPath, token) {
         return hay.includes(search);
       })
       .sort((a, b) => (Number(b.year || 0) - Number(a.year || 0)) || a.name.localeCompare(b.name))
-      .slice(skip, skip + 100)
+      .slice(skip, skip + 500)
       .map((s) => {
         const hasImdb = s.imdb_id && s.imdb_id.startsWith("tt");
         return {

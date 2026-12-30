@@ -856,35 +856,32 @@ class JCinemaProvider : MainAPI() {
             .sortedWith(compareByDescending<Map.Entry<String, List<JCItem>>> { it.value.first().year }.thenBy { it.key })
 
         val lists = mutableListOf<HomePageList>()
-        val perRowLimit = 12
-        val latestMovies = movies.take(perRowLimit)
-        val latestMovieIds = latestMovies.map { it.id }.toSet()
-        if (latestMovies.isNotEmpty()) {
-            lists.add(HomePageList("Latest Movies", latestMovies.map { toMovieCard(it) }))
+        val perRowLimit = if (lowPower) 60 else Int.MAX_VALUE
+        // Surface 100% of catalog movies & shows on Home (NSFW left completely untouched below)
+        if (movies.isNotEmpty()) {
+            lists.add(HomePageList("All Movies (${movies.size})", movies.map { toMovieCard(it) }))
         }
         if (seriesMap.isNotEmpty()) {
-            lists.add(HomePageList("TV Series", seriesMap.take(perRowLimit).map { (name, eps) -> toSeriesCard(name, eps) }))
+            lists.add(HomePageList("TV Series (${seriesMap.size})", seriesMap.map { (name, eps) -> toSeriesCard(name, eps) }))
         }
 
         val uhdMovies = movies.filter { m ->
             val fpClean = m.filePath.replace(fourKHubRegex, "")
             uhdRegex.containsMatchIn(fpClean) || m.uhdH264FileId.isNotBlank() || m.uhdHevcFileId.isNotBlank()
         }
-        val uhdDeduped = uhdMovies.filterNot { it.id in latestMovieIds }
-        val uhdRow = if (uhdDeduped.size >= 3) uhdDeduped else uhdMovies
-        if (uhdRow.isNotEmpty()) {
-            lists.add(HomePageList("4K Ultra HD", uhdRow.take(perRowLimit).map { toMovieCard(it) }))
+        if (uhdMovies.isNotEmpty()) {
+            lists.add(HomePageList("4K Ultra HD (${uhdMovies.size})", uhdMovies.take(perRowLimit).map { toMovieCard(it) }))
         }
 
-        // Netflix-style curated Home rows matching the web UI:
-        // cap at 12 items/row, max 8 genre/franchise rows, min 3 items (1 for universe smart tags).
+        // Show ALL real catalog tags (no 8-row cap, no min-3 hiding) so every title is discoverable by tag.
         val tagBuckets = linkedMapOf<String, LinkedHashMap<String, SearchResponse>>()
         val tagDisplayNames = linkedMapOf<String, String>()
         val priorityTags = listOf(
-            "Marvel", "DC", "Star Wars", "South Indian", "Anime",
-            "Wizarding World", "Fast & Furious", "John Wick",
-            "Bollywood", "Hollywood", "K-Drama", "Cartoon",
-            "Action", "Sci-Fi", "Thriller", "Comedy", "Horror", "Crime", "Drama"
+            "Marvel", "DC", "Star Wars", "Wizarding World", "Fast & Furious", "John Wick",
+            "South Indian", "Bollywood", "Hollywood", "K-Drama", "Anime", "Cartoon", "Animation",
+            "Action", "Adventure", "Sci-Fi", "Thriller", "Crime", "Mystery",
+            "Horror", "Comedy", "Drama", "Romance", "Fantasy", "Family",
+            "History", "Biography", "Sport", "War", "Documentary", "Musical"
         )
         val duplicateRows = setOf("web series", "series", "nsfw", "18+", "adult")
         for (m in movies) {
@@ -910,15 +907,11 @@ class JCinemaProvider : MainAPI() {
         val priorityKeys = priorityTags.map { it.lowercase() }
         val orderedKeys = priorityKeys.filter { tagBuckets.containsKey(it) } +
             tagBuckets.keys.filter { it !in priorityKeys }.sorted()
-        var addedRows = 0
         for (key in orderedKeys) {
-            if (addedRows >= 8) break
             val allCards = tagBuckets[key]?.values?.toList().orEmpty()
-            val minNeeded = if (key in universeTags) 1 else 3
-            if (allCards.size < minNeeded) continue
+            if (allCards.isEmpty()) continue
             val label = tagDisplayNames[key] ?: key
-            lists.add(HomePageList(label, allCards.take(perRowLimit)))
-            addedRows++
+            lists.add(HomePageList("$label (${allCards.size})", allCards.take(perRowLimit)))
         }
 
         if (adultAllowed && nsfwItems.isNotEmpty()) {

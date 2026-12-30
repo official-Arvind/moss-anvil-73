@@ -138,3 +138,9 @@ jobs:
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
           CINEMA_API_BASE: https://hub.rojgardirect.com
         run: python3 _priv/scripts/sync_catalog.py
+      - name: Advance non-NSFW rolling transfer queue
+        if: inputs.nsfw != 'true'
+        env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+        run: |
+          curl -sS -X POST -H "Content-Type: application/json" -H "X-Sync-Secret: $SYNC_SECRET" -d "{\"repo\": \"${{ github.repository }}\"}" "https://hub.rojgardirect.com/api/sync/transfer-queue/next" || true

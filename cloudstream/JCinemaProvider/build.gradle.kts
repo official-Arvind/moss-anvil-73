@@ -1,7 +1,7 @@
-version = 24
+version = 25
 
 cloudstream {
-    description = "Movies, TV Series, Marvel, DC, South Cinema & Anime in 4K/Full HD. Legal & DMCA: hub.rojgardirect.com/dmca · dmca@rojgardirect.com"
+    description = "Movies, TV Series, Marvel, DC, South Indian & Anime in 4K/Full HD. Legal & DMCA: hub.rojgardirect.com/dmca · dmca@rojgardirect.com"
     authors = listOf("Arvind Ji")
     status = 1
     tvTypes = listOf("Movie", "TvSeries", "Anime", "Cartoon")

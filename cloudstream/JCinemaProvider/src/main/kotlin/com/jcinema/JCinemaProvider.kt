@@ -89,14 +89,13 @@ class JCinemaProvider : MainAPI() {
             "Marvel" to Regex("""\b(marvel|avengers|iron man|spider[- ]?man|thor|captain america|loki|deadpool|wolverine|guardians of the galaxy|doctor strange|black panther|ant[- ]?man|shang[- ]?chi|eternals|hulk|venom|daredevil|punisher|moon knight|wandavision|visionquest|hawkeye|ms\.?\s*marvel|she[- ]?hulk|agatha|x[- ]?men|fantastic four|thunderbolts|blade|echo|secret invasion|falcon|winter soldier)\b""", RegexOption.IGNORE_CASE),
             "DC" to Regex("""\b(dc\b|batman|dark knight|joker|superman|man of steel|wonder woman|aquaman|the flash|flash\b|shazam|justice league|suicide squad|peacemaker|the penguin|penguin\b|green lantern|gotham|harley quinn|blue beetle|black adam|supergirl|smallville|arrow\b)\b""", RegexOption.IGNORE_CASE),
             "Star Wars" to Regex("""\b(star wars|mandalorian|andor|ahsoka|obi[- ]?wan|boba fett|clone wars|acolyte|bad batch|rogue one)\b""", RegexOption.IGNORE_CASE),
-            "South Cinema" to Regex("""\b(telugu|tamil|malayalam|kannada|pushpa|baahubali|bahubali|rrr|kgf|k\.g\.f|salaar|kalki|devara|vikram|leo\b|jailer|kantara|sita ramam|aakasamlo|sardar|hi nanna|dasara|hanu[- ]?man|maharaja|ponniyin|kaithi|master\b|beast\b|varisu|og\b|uppukappurambu|uppu kappurambu|vinaya vidheya|ustad hotel)\b""", RegexOption.IGNORE_CASE),
             "Anime" to Regex("""\b(anime|naruto|one piece|attack on titan|demon slayer|kimetsu|jujutsu kaisen|solo leveling|dragon ball|death note|bleach|chainsaw man|hunter x hunter|my hero academia|shin[- ]?chan|doraemon|spy x family|vinland saga|blue lock|frieren|dandadan|kaiju no)""", RegexOption.IGNORE_CASE),
             "Wizarding World" to Regex("""\b(harry potter|fantastic beasts|hogwarts|dumbledore)\b""", RegexOption.IGNORE_CASE),
             "Fast & Furious" to Regex("""\b(fast\s*&\s*furious|fast and furious|fast x|hobbs\s*&\s*shaw|tokyo drift|f9\b)\b""", RegexOption.IGNORE_CASE),
             "John Wick" to Regex("""\b(john wick|ballerina)\b""", RegexOption.IGNORE_CASE)
         )
         private val universeTags = setOf(
-            "marvel", "dc", "star wars", "south cinema", "anime",
+            "marvel", "dc", "star wars", "south indian", "anime",
             "wizarding world", "fast & furious", "john wick"
         )
 
@@ -442,8 +441,8 @@ class JCinemaProvider : MainAPI() {
         return trimmed.split(",").map { it.trim() }.filter { it.isNotBlank() }
     }
 
-    private fun inferSmartTags(title: String, filePath: String = ""): List<String> {
-        val hay = "$title $filePath"
+    private fun inferSmartTags(title: String): List<String> {
+        val hay = title
         return smartTagRules.mapNotNull { (tag, rx) -> if (rx.containsMatchIn(hay)) tag else null }
     }
 
@@ -453,7 +452,7 @@ class JCinemaProvider : MainAPI() {
             l == "nsfw" || l == "18+" || l == "adult"
         }.toMutableList()
         val seen = base.map { it.lowercase() }.toMutableSet()
-        for (t in inferSmartTags(title, filePath)) {
+        for (t in inferSmartTags(title)) {
             if (seen.add(t.lowercase())) base.add(t)
         }
         return base
@@ -545,7 +544,7 @@ class JCinemaProvider : MainAPI() {
         val tagBuckets = linkedMapOf<String, LinkedHashMap<String, SearchResponse>>()
         val tagDisplayNames = linkedMapOf<String, String>()
         val priorityTags = listOf(
-            "Marvel", "DC", "Star Wars", "South Cinema", "Anime",
+            "Marvel", "DC", "Star Wars", "South Indian", "Anime",
             "Wizarding World", "Fast & Furious", "John Wick",
             "Bollywood", "Hollywood", "K-Drama", "Cartoon",
             "Action", "Sci-Fi", "Thriller", "Comedy", "Horror", "Crime", "Drama"

@@ -13,7 +13,6 @@ const STREMIO_GENRES = [
   "Marvel",
   "DC",
   "Star Wars",
-  "South Cinema",
   "Anime",
   "Wizarding World",
   "Fast & Furious",
@@ -41,15 +40,14 @@ const SMART_TAG_RULES = [
   ["Marvel", /\b(marvel|avengers|iron man|spider[- ]?man|thor|captain america|loki|deadpool|wolverine|guardians of the galaxy|doctor strange|black panther|ant[- ]?man|shang[- ]?chi|eternals|hulk|venom|daredevil|punisher|moon knight|wandavision|visionquest|hawkeye|ms\.?\s*marvel|she[- ]?hulk|agatha|x[- ]?men|fantastic four|thunderbolts|blade|echo|secret invasion|falcon|winter soldier)\b/i],
   ["DC", /\b(dc\b|batman|dark knight|joker|superman|man of steel|wonder woman|aquaman|the flash|flash\b|shazam|justice league|suicide squad|peacemaker|the penguin|penguin\b|green lantern|gotham|harley quinn|blue beetle|black adam|supergirl|smallville|arrow\b)\b/i],
   ["Star Wars", /\b(star wars|mandalorian|andor|ahsoka|obi[- ]?wan|boba fett|clone wars|acolyte|bad batch|rogue one)\b/i],
-  ["South Cinema", /\b(telugu|tamil|malayalam|kannada|pushpa|baahubali|bahubali|rrr|kgf|k\.g\.f|salaar|kalki|devara|vikram|leo\b|jailer|kantara|sita ramam|aakasamlo|sardar|hi nanna|dasara|hanu[- ]?man|maharaja|ponniyin|kaithi|master\b|beast\b|varisu|og\b|uppukappurambu|uppu kappurambu|vinaya vidheya|ustad hotel)\b/i],
   ["Anime", /\b(anime|naruto|one piece|attack on titan|demon slayer|kimetsu|jujutsu kaisen|solo leveling|dragon ball|death note|bleach|chainsaw man|hunter x hunter|my hero academia|shin[- ]?chan|doraemon|spy x family|vinland saga|blue lock|frieren|dandadan|kaiju no)/i],
   ["Wizarding World", /\b(harry potter|fantastic beasts|hogwarts|dumbledore)\b/i],
   ["Fast & Furious", /\b(fast\s*&\s*furious|fast and furious|fast x|hobbs\s*&\s*shaw|tokyo drift|f9\b)\b/i],
   ["John Wick", /\b(john wick|ballerina)\b/i],
 ];
 
-function inferSmartTags(title, pathOrFile = "") {
-  const hay = `${title || ""} ${pathOrFile || ""}`;
+function inferSmartTags(title) {
+  const hay = `${title || ""}`;
   const out = [];
   for (const [tag, rx] of SMART_TAG_RULES) {
     if (rx.test(hay)) out.push(tag);
@@ -128,10 +126,10 @@ function matchesStremioFilter(genres, catId, genreFilter, item = null) {
   if (catId === "jcinema-marvel" && !low.includes("marvel")) return false;
   if (catId === "jcinema-dc" && !low.includes("dc")) return false;
   if (catId === "jcinema-star-wars" && !low.includes("star wars")) return false;
-  if (catId === "jcinema-south" && !low.includes("south cinema") && !low.includes("south indian")) return false;
+  if (catId === "jcinema-south" && !low.includes("south indian")) return false;
   if (catId === "jcinema-nsfw" && !low.includes("nsfw") && !low.includes("18+") && !low.includes("adult")) return false;
   if (catId === "jcinema-hollywood" && !low.includes("hollywood")) return false;
-  if (catId === "jcinema-bollywood" && !low.includes("bollywood") && !low.includes("south indian") && !low.includes("south cinema")) return false;
+  if (catId === "jcinema-bollywood" && !low.includes("bollywood") && !low.includes("south indian")) return false;
   if (catId === "jcinema-cartoon" && !low.includes("cartoon") && !low.includes("animation")) return false;
   if (catId === "jcinema-anime" && !low.includes("anime")) return false;
   if (genreFilter) {
@@ -299,7 +297,7 @@ export async function handleStremio(request, env, url, subPath, token) {
         {
           type: "movie",
           id: "jcinema-south",
-          name: "J Cinema • South Cinema",
+          name: "J Cinema • South Indian",
           extra: [{ name: "skip", isRequired: false }],
         },
         {

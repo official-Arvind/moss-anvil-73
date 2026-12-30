@@ -1,0 +1,140 @@
+name: Cloud URL to Drive Transfer (20x Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      urls_b64:
+        description: "Base64-encoded newline-separated URLs, nsfw_search JSON, or private job:<id>"
+        required: true
+        type: string
+      remote:
+        description: "Target rclone Drive remote"
+        required: true
+        default: "Drive"
+        type: string
+      folder:
+        description: "Target Drive folder (auto detects Movies vs Shows)"
+        required: false
+        default: "auto"
+        type: string
+      extract_zips:
+        description: "Download & auto-extract archives"
+        required: false
+        default: "true"
+        type: string
+      nsfw:
+        description: "Route into J Cinema/NSFW/{Movies,Shows}"
+        required: false
+        default: "false"
+        type: string
+      max_items:
+        description: "Max queued URLs (up to 120)"
+        required: false
+        default: "100"
+        type: string
+
+jobs:
+  discover:
+    name: Discover Queued Transfer URLs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      has_items: ${{ steps.scan.outputs.has_items }}
+      matrix: ${{ steps.scan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: official-Arvind/cinema-nas-worker
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: _priv
+          sparse-checkout: scripts
+      - run: python3 -m pip install --break-system-packages -q -U yt-dlp || true
+      - id: scan
+        env:
+          URLS_B64: ${{ inputs.urls_b64 }}
+          MAX_ITEMS: ${{ inputs.max_items || '100' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: |
+          MATRIX=$(python3 _priv/scripts/transfer_worker.py --discover)
+          echo "Transfer matrix: $MATRIX"
+          if [ "$MATRIX" = "[]" ] || [ -z "$MATRIX" ]; then
+            echo "has_items=false" >> "$GITHUB_OUTPUT"
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_items=true" >> "$GITHUB_OUTPUT"
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          fi
+
+  transfer:
+    name: "📥 ${{ matrix.item.index }}. ${{ matrix.item.label }}"
+    needs: discover
+    if: needs.discover.outputs.has_items == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        item: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: official-Arvind/cinema-nas-worker
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: _priv
+          sparse-checkout: scripts
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/swift /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 ffmpeg unzip p7zip-full rclone tar gzip bzip2 xz-utils && (sudo apt-get install -y -qq unrar || true)
+          python3 -m pip install --break-system-packages -q -U yt-dlp gallery-dl || true
+      - env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - env:
+          URLS_B64: ${{ inputs.urls_b64 }}
+          ITEM_JSON: ${{ toJson(matrix.item) }}
+          TARGET_REMOTE: ${{ inputs.remote }}
+          TARGET_FOLDER: ${{ inputs.folder || 'auto' }}
+          EXTRACT_ZIPS: "true"
+          TARGET_NSFW: ${{ inputs.nsfw || 'false' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 -u _priv/scripts/transfer_worker.py --single "${{ matrix.item.index }}"
+
+  resync:
+    name: Sync New Media & Cleanup Vault
+    needs: [discover, transfer]
+    if: always() && needs.discover.outputs.has_items == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: official-Arvind/cinema-nas-worker
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: _priv
+          sparse-checkout: scripts
+      - env:
+          URLS_B64: ${{ inputs.urls_b64 }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 _priv/scripts/transfer_worker.py --cleanup
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+      - env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+      - env:
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          CINEMA_API_BASE: https://hub.rojgardirect.com
+        run: python3 _priv/scripts/sync_catalog.py

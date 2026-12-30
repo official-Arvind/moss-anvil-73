@@ -74,4 +74,4 @@ jobs:
           ITEM_JSON: ${{ toJson(matrix.item) }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
           CINEMA_API_BASE: https://hub.rojgardirect.com
-        run: python3 -u _priv/scripts/optimize_media.py --single
+        run: python3 -u _priv/scripts/optimize_media.py --single "$ITEM_JSON"

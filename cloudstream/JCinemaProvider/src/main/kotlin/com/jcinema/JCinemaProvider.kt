@@ -7,12 +7,20 @@ import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -75,8 +83,9 @@ class JCinemaProvider : MainAPI() {
         private val fileRoutes = ConcurrentHashMap<String, JCRouteInfo>()
         private val quotaBlockedUntilMs = ConcurrentHashMap<String, Long>()
         private val driveFileIdRegex = Regex("""/drive/v3/files/([^/?#]+)""")
-        private val weakTvRegex = Regex(
-            """RTD2841|rtd28|beyondtv|uniontv|percee|TCL.*32S|AFTM|AFTT|mt5862|m7322|aml_s905""",
+        // Strictly 1080p-only legacy SoCs / models. Do NOT include RT2851/BeyondTV, M7322, or Amlogic S905 — those are 4K HDR TVs!
+        private val weak1080pOnlyRegex = Regex(
+            """RTD2841|TCL.*32S|AFTM|AFTT|mt5862""",
             RegexOption.IGNORE_CASE
         )
         private val quotaErrRegex = Regex(
@@ -84,7 +93,14 @@ class JCinemaProvider : MainAPI() {
             RegexOption.IGNORE_CASE
         )
         private val fourKHubRegex = Regex("""4khdhub""", RegexOption.IGNORE_CASE)
-        private val uhdRegex = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE)
+        private val uhdRegex = Regex("""(?<![a-zA-Z0-9])(2160p|4k|uhd)(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
+        private val av1Regex = Regex("""(?<![a-zA-Z0-9])av1(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
+        private val vp9Regex = Regex("""(?<![a-zA-Z0-9])vp9(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
+        private val hevcRegex = Regex("""(?:hevc|h\.?265|x265)""", RegexOption.IGNORE_CASE)
+        private val h264Regex = Regex("""(?:h\.?264|x264|(?<![a-zA-Z0-9])avc(?![a-zA-Z0-9]))""", RegexOption.IGNORE_CASE)
+        private val swCodecSuffixRegex = Regex("""[._-]sw(?:[._-]|$)""")
+        private val reqRangeRegex = Regex("""^bytes=(\d+)-(\d*)$""", RegexOption.IGNORE_CASE)
+        private val contentRangeRegex = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
         private val smartTagRules: List<Pair<String, Regex>> = listOf(
             "Marvel" to Regex("""\b(marvel|avengers|iron man|spider[- ]?man|thor|captain america|loki|deadpool|wolverine|guardians of the galaxy|doctor strange|black panther|ant[- ]?man|shang[- ]?chi|eternals|hulk|venom|daredevil|punisher|moon knight|wandavision|visionquest|hawkeye|ms\.?\s*marvel|she[- ]?hulk|agatha|x[- ]?men|fantastic four|thunderbolts|blade|echo|secret invasion|falcon|winter soldier)\b""", RegexOption.IGNORE_CASE),
             "DC" to Regex("""\b(dc\b|batman|dark knight|joker|superman|man of steel|wonder woman|aquaman|the flash|flash\b|shazam|justice league|suicide squad|peacemaker|the penguin|penguin\b|green lantern|gotham|harley quinn|blue beetle|black adam|supergirl|smallville|arrow\b)\b""", RegexOption.IGNORE_CASE),
@@ -103,7 +119,9 @@ class JCinemaProvider : MainAPI() {
         private const val AUTH_MIN_SAFETY_MS = 120_000L
         private const val FORCE_REFRESH_COOLDOWN_MS = 15_000L
         private const val QUOTA_COOLDOWN_MS = 20L * 60_000L
-        private const val TRANSIENT_COOLDOWN_MS = 90_000L
+        private const val TRANSIENT_COOLDOWN_MS = 45_000L
+        private const val MAX_RESUME_RETRIES = 6
+        private const val RESUME_PROGRESS_RESET_BYTES = 64L * 1024L
         private val mapper = jacksonObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
@@ -111,8 +129,8 @@ class JCinemaProvider : MainAPI() {
             app.baseClient.newBuilder()
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(1, 20, TimeUnit.SECONDS))
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
                 .cache(null)
                 .followRedirects(true)
                 .followSslRedirects(true)
@@ -124,12 +142,13 @@ class JCinemaProvider : MainAPI() {
         // which OOM-crashes low-RAM Android TVs (TCL 32S6500S = 174 MB heap) inside okio.Segment.<init>!
         // HTTP/1.1 relies on kernel TCP backpressure instead of Java heap buffering (flat ~KB footprint) while
         // preserving app.baseClient's Conscrypt TLS 1.2/1.3, DNS settings, bearer refresh, and /stream/ failover.
+        // readTimeout is 60s (> ExoPlayer DEFAULT_MAX_BUFFER_MS=50s) to avoid idle socket drops when buffer is full.
         private val videoHttp1Client: OkHttpClient by lazy {
             app.baseClient.newBuilder()
                 .protocols(listOf(Protocol.HTTP_1_1))
-                .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(25, TimeUnit.SECONDS)
+                .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .cache(null)
                 .followRedirects(true)
@@ -207,6 +226,7 @@ class JCinemaProvider : MainAPI() {
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
         return Interceptor { chain ->
             val origReq = chain.request()
+            val outerCall = chain.call()
             val host = origReq.url.host.lowercase()
             val isGoogleApis = host.endsWith("googleapis.com")
             val isGoogleUserContent = host.endsWith("googleusercontent.com")
@@ -216,12 +236,62 @@ class JCinemaProvider : MainAPI() {
             }
 
             fun executeHttp1(req: Request): Response {
-                if (chain.call().isCanceled()) throw IOException("Canceled")
-                return videoHttp1Client.newCall(req).execute()
+                if (outerCall.isCanceled()) throw IOException("Canceled")
+                val inner = videoHttp1Client.newCall(req)
+                return try {
+                    val r = inner.execute()
+                    if (outerCall.isCanceled()) {
+                        r.close()
+                        throw IOException("Canceled")
+                    }
+                    r
+                } catch (e: IOException) {
+                    if (outerCall.isCanceled()) inner.cancel()
+                    throw e
+                }
             }
 
-            if (isWorkerStream) {
-                val cleanWorkerReq = origReq.newBuilder()
+            fun parseReqRange(req: Request): Pair<Long, Long?> {
+                val raw = req.header("Range")?.trim().orEmpty()
+                val m = reqRangeRegex.matchEntire(raw) ?: return 0L to null
+                val start = m.groupValues[1].toLongOrNull() ?: 0L
+                val endStr = m.groupValues[2]
+                val end = if (endStr.isNotEmpty()) endStr.toLongOrNull() else null
+                return start to end
+            }
+
+            fun parseContentRange(hdr: String?): Triple<Long, Long, Long>? {
+                if (hdr.isNullOrBlank()) return null
+                val m = contentRangeRegex.matchEntire(hdr.trim()) ?: return null
+                val start = m.groupValues[1].toLongOrNull() ?: return null
+                val end = m.groupValues[2].toLongOrNull() ?: return null
+                val total = m.groupValues[3].toLongOrNull() ?: -1L
+                return Triple(start, end, total)
+            }
+
+            fun buildWorkerUrl(r: JCRouteInfo): String {
+                val encId = URLEncoder.encode(r.itemId, "UTF-8")
+                val encVar = URLEncoder.encode(r.variant, "UTF-8")
+                return "$mainUrl/stream/$encId?variant=$encVar&uncapped_window=1"
+            }
+
+            fun buildCleanWorkerReq(base: Request, urlOverride: String?, rangeOverride: String?): Request {
+                val b = base.newBuilder()
+                if (!urlOverride.isNullOrBlank()) {
+                    b.url(urlOverride)
+                } else {
+                    val u = base.url
+                    if (u.queryParameter("uncapped_window") != "1") {
+                        b.url(
+                            u.newBuilder()
+                                .removeAllQueryParameters("fullrange")
+                                .setQueryParameter("uncapped_window", "1")
+                                .build()
+                        )
+                    }
+                }
+                if (rangeOverride != null) b.header("Range", rangeOverride)
+                return b
                     .removeHeader("Authorization")
                     .removeHeader("authorization")
                     .removeHeader("Origin")
@@ -232,13 +302,6 @@ class JCinemaProvider : MainAPI() {
                     .header("Cache-Control", "no-store")
                     .header("User-Agent", buildUserAgent())
                     .build()
-                var wResp = executeHttp1(cleanWorkerReq)
-                if (wResp.code == 429 || wResp.code in 500..504) {
-                    wResp.close()
-                    try { Thread.sleep(300L) } catch (_: InterruptedException) {}
-                    wResp = executeHttp1(cleanWorkerReq)
-                }
-                return@Interceptor wResp
             }
 
             val fileId = if (isGoogleApis) {
@@ -248,25 +311,8 @@ class JCinemaProvider : MainAPI() {
             } else ""
             val route = if (fileId.isNotBlank()) fileRoutes[fileId] else null
 
-            fun buildWorkerFallbackReq(base: Request, r: JCRouteInfo): Request {
-                val encId = URLEncoder.encode(r.itemId, "UTF-8")
-                val encVar = URLEncoder.encode(r.variant, "UTF-8")
-                return base.newBuilder()
-                    .url("$mainUrl/stream/$encId?variant=$encVar&fullrange=1")
-                    .removeHeader("Authorization")
-                    .removeHeader("authorization")
-                    .removeHeader("Origin")
-                    .removeHeader("origin")
-                    .header("Referer", mainUrl)
-                    .header("Accept", "*/*")
-                    .header("Accept-Encoding", "identity")
-                    .header("Cache-Control", "no-store")
-                    .header("User-Agent", buildUserAgent())
-                    .build()
-            }
-
-            fun proceedWorkerFallback(r: JCRouteInfo): Response {
-                val fbReq = buildWorkerFallbackReq(origReq, r)
+            fun proceedWorkerFallback(r: JCRouteInfo, rangeOverride: String? = null): Response {
+                val fbReq = buildCleanWorkerReq(origReq, buildWorkerUrl(r), rangeOverride)
                 var fbResp = executeHttp1(fbReq)
                 if (fbResp.code == 429 || fbResp.code in 500..504) {
                     fbResp.close()
@@ -289,9 +335,158 @@ class JCinemaProvider : MainAPI() {
                 quotaBlockedUntilMs[fid] = System.currentTimeMillis() + ms
             }
 
+            fun buildCleanDirectReq(base: Request, authHdr: String, rangeOverride: String? = null): Request {
+                val b = base.newBuilder()
+                    .removeHeader("Referer")
+                    .removeHeader("referer")
+                    .removeHeader("Origin")
+                    .removeHeader("origin")
+                    .header("Accept-Encoding", "identity")
+                    .header("Cache-Control", "no-store")
+                    .header("Accept", "*/*")
+                    .header("User-Agent", buildUserAgent())
+                if (rangeOverride != null) b.header("Range", rangeOverride)
+                if (isGoogleApis && authHdr.startsWith("Bearer ")) {
+                    b.header("Authorization", authHdr)
+                }
+                return b.build()
+            }
+
+            fun wrapResumingIfNeeded(initialResp: Response, startedOnWorker: Boolean): Response {
+                if (!origReq.method.equals("GET", ignoreCase = true)) return initialResp
+                if (initialResp.code != 200 && initialResp.code != 206) return initialResp
+                val initBody = initialResp.body ?: return initialResp
+
+                val (reqStart, reqExplicitEnd) = parseReqRange(origReq)
+                val cr = parseContentRange(initialResp.header("Content-Range"))
+                val bodyCl = initBody.contentLength()
+                val startOffset = cr?.first ?: if (initialResp.code == 206) reqStart else 0L
+                val totalSize = when {
+                    cr != null && cr.third > 0L -> cr.third
+                    initialResp.code == 200 && bodyCl > 0L -> bodyCl
+                    else -> -1L
+                }
+                val targetEnd = when {
+                    reqExplicitEnd != null && totalSize > 0L -> minOf(reqExplicitEnd, totalSize - 1L)
+                    reqExplicitEnd != null -> reqExplicitEnd
+                    totalSize > 0L -> totalSize - 1L
+                    else -> -1L
+                }
+                val expectedLen = if (targetEnd >= startOffset && targetEnd >= 0L) (targetEnd - startOffset + 1L) else bodyCl
+                val crEnd = cr?.second ?: (if (bodyCl > 0L) startOffset + bodyCl - 1L else -1L)
+                // Nothing to resume if length is completely unknown and it's not a partial 206
+                if (totalSize <= 0L && expectedLen <= 0L) return initialResp
+
+                val sampleId = route?.itemId ?: lastSampleItemId
+                val mediaType = initBody.contentType()
+
+                val reopen: (Long, Boolean) -> Pair<Response, Boolean>? = reopen@{ offset, preferWorker ->
+                    if (outerCall.isCanceled()) return@reopen null
+                    val rangeHdr = if (reqExplicitEnd != null && targetEnd >= offset) {
+                        "bytes=$offset-$targetEnd"
+                    } else {
+                        "bytes=$offset-"
+                    }
+                    val tryWorkerFirst = startedOnWorker || preferWorker || !isGoogleApis ||
+                        (fileId.isNotBlank() && (quotaBlockedUntilMs[fileId] ?: 0L) > System.currentTimeMillis())
+
+                    if (!tryWorkerFirst && isGoogleApis) {
+                        var authHdr = fetchReadonlyTokenSync(sampleId, forceRefresh = false)
+                            .ifBlank { origReq.header("Authorization").orEmpty() }
+                        try {
+                            var r = executeHttp1(buildCleanDirectReq(origReq, authHdr, rangeHdr))
+                            if (r.code == 401 || r.code == 403) {
+                                val errTxt = if (r.code == 403) runCatching { r.peekBody(1024L).string() }.getOrDefault("") else ""
+                                val isQuota = r.code == 403 && quotaErrRegex.containsMatchIn(errTxt)
+                                if (isQuota) {
+                                    markCooldown(fileId, QUOTA_COOLDOWN_MS)
+                                } else {
+                                    val renewed = fetchReadonlyTokenSync(sampleId, forceRefresh = true)
+                                    if (renewed.startsWith("Bearer ") && renewed != authHdr) {
+                                        r.close()
+                                        authHdr = renewed
+                                        r = executeHttp1(buildCleanDirectReq(origReq, authHdr, rangeHdr))
+                                    }
+                                }
+                            }
+                            if (r.code == 200 || r.code == 206) {
+                                return@reopen r to false
+                            }
+                            val coolMs = if (r.code == 429 || r.code >= 500) TRANSIENT_COOLDOWN_MS else QUOTA_COOLDOWN_MS
+                            if (r.code == 403 || r.code == 404 || r.code == 429 || r.code >= 500) {
+                                markCooldown(fileId, coolMs)
+                            }
+                            r.close()
+                        } catch (_: IOException) {
+                            if (outerCall.isCanceled()) return@reopen null
+                            markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
+                        }
+                    }
+
+                    // Worker fallback (or native worker stream) with uncapped_window=1
+                    if (startedOnWorker && isWorkerStream) {
+                        return@reopen try {
+                            val wr = executeHttp1(buildCleanWorkerReq(origReq, null, rangeHdr))
+                            if (wr.code == 200 || wr.code == 206) wr to true else { wr.close(); null }
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                    if (route != null) {
+                        return@reopen try {
+                            val wr = executeHttp1(buildCleanWorkerReq(origReq, buildWorkerUrl(route), rangeHdr))
+                            if (wr.code == 200 || wr.code == 206) wr to true else { wr.close(); null }
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                    if (isGoogleUserContent) {
+                        return@reopen try {
+                            val gr = executeHttp1(buildCleanDirectReq(origReq, "", rangeHdr))
+                            if (gr.code == 200 || gr.code == 206) gr to false else { gr.close(); null }
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                    null
+                }
+
+                val resumingBody = ResumingResponseBody(
+                    mediaType = mediaType,
+                    declaredLength = expectedLen,
+                    initialResp = initialResp,
+                    initialStart = startOffset,
+                    targetEnd = targetEnd,
+                    initialOnWorker = startedOnWorker,
+                    outerCall = outerCall,
+                    reopen = reopen,
+                )
+
+                val outBuilder = initialResp.newBuilder().body(resumingBody)
+                    .removeHeader("Transfer-Encoding")
+                if (expectedLen > 0L) {
+                    outBuilder.header("Content-Length", expectedLen.toString())
+                }
+                if (initialResp.code == 206 && targetEnd >= startOffset && totalSize > 0L && crEnd < targetEnd) {
+                    outBuilder.header("Content-Range", "bytes $startOffset-$targetEnd/$totalSize")
+                }
+                return outBuilder.build()
+            }
+
+            if (isWorkerStream) {
+                val cleanWorkerReq = buildCleanWorkerReq(origReq, null, null)
+                var wResp = executeHttp1(cleanWorkerReq)
+                if (wResp.code == 429 || wResp.code in 500..504) {
+                    wResp.close()
+                    try { Thread.sleep(300L) } catch (_: InterruptedException) {}
+                    wResp = executeHttp1(cleanWorkerReq)
+                }
+                return@Interceptor wrapResumingIfNeeded(wResp, startedOnWorker = true)
+            }
+
             val now = System.currentTimeMillis()
             if (isGoogleApis && route != null && (quotaBlockedUntilMs[fileId] ?: 0L) > now) {
-                return@Interceptor proceedWorkerFallback(route)
+                return@Interceptor wrapResumingIfNeeded(proceedWorkerFallback(route), startedOnWorker = true)
             }
 
             val sampleId = route?.itemId ?: lastSampleItemId
@@ -302,29 +497,13 @@ class JCinemaProvider : MainAPI() {
                 ""
             }
 
-            fun buildCleanReq(base: Request, authHdr: String): Request {
-                val b = base.newBuilder()
-                    .removeHeader("Referer")
-                    .removeHeader("referer")
-                    .removeHeader("Origin")
-                    .removeHeader("origin")
-                    .header("Accept-Encoding", "identity")
-                    .header("Cache-Control", "no-store")
-                    .header("Accept", "*/*")
-                    .header("User-Agent", buildUserAgent())
-                if (isGoogleApis && authHdr.startsWith("Bearer ")) {
-                    b.header("Authorization", authHdr)
-                }
-                return b.build()
-            }
-
-            val firstReq = buildCleanReq(origReq, freshAuth)
+            val firstReq = buildCleanDirectReq(origReq, freshAuth)
             var resp: Response = try {
                 executeHttp1(firstReq)
             } catch (ioe: IOException) {
-                if (route != null && !chain.call().isCanceled()) {
+                if (route != null && !outerCall.isCanceled()) {
                     markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
-                    return@Interceptor proceedWorkerFallback(route)
+                    return@Interceptor wrapResumingIfNeeded(proceedWorkerFallback(route), startedOnWorker = true)
                 }
                 throw ioe
             }
@@ -334,11 +513,11 @@ class JCinemaProvider : MainAPI() {
                 if (renewed.startsWith("Bearer ")) {
                     resp.close()
                     resp = try {
-                        executeHttp1(buildCleanReq(origReq, renewed))
+                        executeHttp1(buildCleanDirectReq(origReq, renewed))
                     } catch (ioe: IOException) {
-                        if (route != null && !chain.call().isCanceled()) {
+                        if (route != null && !outerCall.isCanceled()) {
                             markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
-                            return@Interceptor proceedWorkerFallback(route)
+                            return@Interceptor wrapResumingIfNeeded(proceedWorkerFallback(route), startedOnWorker = true)
                         }
                         throw ioe
                     }
@@ -351,23 +530,25 @@ class JCinemaProvider : MainAPI() {
                     if (renewed.startsWith("Bearer ") && renewed != freshAuth) {
                         resp.close()
                         resp = try {
-                            executeHttp1(buildCleanReq(origReq, renewed))
+                            executeHttp1(buildCleanDirectReq(origReq, renewed))
                         } catch (ioe: IOException) {
-                            if (route != null && !chain.call().isCanceled()) {
+                            if (route != null && !outerCall.isCanceled()) {
                                 markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
-                                return@Interceptor proceedWorkerFallback(route)
+                                return@Interceptor wrapResumingIfNeeded(proceedWorkerFallback(route), startedOnWorker = true)
                             }
                             throw ioe
                         }
                     }
+                } else {
+                    markCooldown(fileId, QUOTA_COOLDOWN_MS)
                 }
             }
 
             if (route != null && (resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 429 || resp.code >= 500)) {
-                val coolMs = if (resp.code == 429 || resp.code >= 500) TRANSIENT_COOLDOWN_MS else QUOTA_COOLDOWN_MS
-                markCooldown(fileId, coolMs)
+                val alreadyQuota = (quotaBlockedUntilMs[fileId] ?: 0L) > System.currentTimeMillis()
+                if (!alreadyQuota) markCooldown(fileId, TRANSIENT_COOLDOWN_MS)
                 resp.close()
-                return@Interceptor proceedWorkerFallback(route)
+                return@Interceptor wrapResumingIfNeeded(proceedWorkerFallback(route), startedOnWorker = true)
             }
 
             if (route == null && (resp.code == 429 || resp.code in 500..504)) {
@@ -376,8 +557,154 @@ class JCinemaProvider : MainAPI() {
                 resp = executeHttp1(firstReq)
             }
 
-            resp
+            wrapResumingIfNeeded(resp, startedOnWorker = false)
         }
+    }
+
+    /**
+     * Zero-copy Okio ResponseBody that transparently resumes Range requests after mid-stream TCP drops,
+     * unexpected EOF, or truncated HTTP 206 windows without bubbling ERROR_CODE_IO_UNSPECIFIED (2000) to ExoPlayer.
+     */
+    private class ResumingResponseBody(
+        private val mediaType: MediaType?,
+        private val declaredLength: Long,
+        initialResp: Response,
+        initialStart: Long,
+        private val targetEnd: Long,
+        initialOnWorker: Boolean,
+        private val outerCall: Call,
+        private val reopen: (Long, Boolean) -> Pair<Response, Boolean>?,
+    ) : ResponseBody() {
+        private val lock = Any()
+        @Volatile private var closed = false
+        private var currentResp: Response? = initialResp
+        private var currentSource: BufferedSource? = initialResp.body?.source()
+        private var nextOffset: Long = initialStart
+        private var onWorker: Boolean = initialOnWorker
+        private var bytesSinceRetry: Long = 0L
+        private var consecutiveFailures: Int = 0
+
+        private val resumingSource = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (byteCount == 0L) return 0L
+                while (true) {
+                    if (closed || outerCall.isCanceled()) throw IOException("Canceled")
+                    if (targetEnd >= 0L && nextOffset > targetEnd) return -1L
+
+                    val src = synchronized(lock) { currentSource }
+                    if (src != null) {
+                        val toRead = if (targetEnd >= 0L) minOf(byteCount, targetEnd - nextOffset + 1L) else byteCount
+                        try {
+                            val n = src.read(sink, toRead)
+                            if (n > 0L) {
+                                nextOffset += n
+                                bytesSinceRetry += n
+                                if (bytesSinceRetry >= RESUME_PROGRESS_RESET_BYTES) {
+                                    consecutiveFailures = 0
+                                }
+                                return n
+                            }
+                            if (n == -1L) {
+                                if (targetEnd < 0L || nextOffset > targetEnd) {
+                                    return -1L
+                                }
+                                // Truncated 206 or premature EOF — seamlessly fetch next byte range
+                                val cleanChunk = bytesSinceRetry >= RESUME_PROGRESS_RESET_BYTES
+                                closeCurrentResp()
+                                if (!tryReopen(immediateTruncated = cleanChunk)) {
+                                    throw IOException("Unexpected EOF at byte $nextOffset/${targetEnd + 1L}")
+                                }
+                                continue
+                            }
+                        } catch (ioe: IOException) {
+                            closeCurrentResp()
+                            if (closed || outerCall.isCanceled()) throw ioe
+                            if (!tryReopen(immediateTruncated = false)) {
+                                throw ioe
+                            }
+                            continue
+                        }
+                    } else {
+                        if (!tryReopen(immediateTruncated = false)) {
+                            throw IOException("Unable to resume stream at byte $nextOffset")
+                        }
+                    }
+                }
+            }
+
+            override fun timeout(): Timeout = synchronized(lock) { currentSource?.timeout() ?: Timeout.NONE }
+
+            override fun close() {
+                closed = true
+                closeCurrentResp()
+            }
+        }
+
+        private val buffered: BufferedSource by lazy { resumingSource.buffer() }
+
+        private fun closeCurrentResp() {
+            val r = synchronized(lock) {
+                val old = currentResp
+                currentResp = null
+                currentSource = null
+                old
+            }
+            runCatching { r?.close() }
+        }
+
+        private fun tryReopen(immediateTruncated: Boolean): Boolean {
+            // Immediate continuation for a cleanly truncated HTTP 206 window shouldn't sleep or penalize retry budget
+            var attempts = if (immediateTruncated) 0 else consecutiveFailures
+            while (attempts < MAX_RESUME_RETRIES) {
+                if (closed || outerCall.isCanceled()) return false
+                if (!immediateTruncated || attempts > 0) {
+                    val delayMs = minOf(3500L, 250L * (1L shl minOf(attempts, 4)))
+                    try { Thread.sleep(delayMs) } catch (_: InterruptedException) { return false }
+                }
+                if (closed || outerCall.isCanceled()) return false
+
+                // After 1 direct failure mid-stream, switch remainder to Worker /stream/
+                val preferWorker = onWorker || (!immediateTruncated && attempts >= 1)
+                val opened = reopen(nextOffset, preferWorker)
+                if (opened != null) {
+                    val (newResp, usedWorker) = opened
+                    val crRaw = newResp.header("Content-Range")?.trim().orEmpty()
+                    val crMatch = contentRangeRegex.matchEntire(crRaw)
+                    val newStart = crMatch?.groupValues?.get(1)?.toLongOrNull() ?: if (newResp.code == 200) 0L else -1L
+                    val newSrc = newResp.body?.source()
+                    if (newSrc != null && newStart in 0L..nextOffset) {
+                        val skipBytes = nextOffset - newStart
+                        if (skipBytes == 0L || skipBytes <= 1_048_576L) {
+                            val skipOk = if (skipBytes > 0L) {
+                                runCatching { newSrc.skip(skipBytes); true }.getOrDefault(false)
+                            } else true
+                            if (skipOk) {
+                                synchronized(lock) {
+                                    if (closed) {
+                                        runCatching { newResp.close() }
+                                        return false
+                                    }
+                                    currentResp = newResp
+                                    currentSource = newSrc
+                                    onWorker = usedWorker
+                                    bytesSinceRetry = 0L
+                                    if (!immediateTruncated) consecutiveFailures = attempts + 1
+                                }
+                                return true
+                            }
+                        }
+                    }
+                    runCatching { newResp.close() }
+                }
+                attempts++
+                consecutiveFailures = attempts
+            }
+            return false
+        }
+
+        override fun contentType(): MediaType? = mediaType
+        override fun contentLength(): Long = declaredLength
+        override fun source(): BufferedSource = buffered
     }
 
     override var name = "J Cinema"
@@ -394,27 +721,37 @@ class JCinemaProvider : MainAPI() {
             !n.startsWith("c2.android.") &&
             !n.startsWith("c2.google.") &&
             !n.startsWith("omx.ffmpeg.") &&
-            !n.contains(".sw.") &&
-            !n.contains("_sw") &&
-            !n.contains("-sw") &&
+            !swCodecSuffixRegex.containsMatchIn(n) &&
             !n.contains(".software")
     }
 
+    private fun deviceSignature(): String =
+        "${Build.HARDWARE} ${Build.BOARD} ${Build.MODEL} ${Build.DEVICE} ${Build.PRODUCT} ${Build.BRAND} ${Build.MANUFACTURER}"
+
+    // Used for poster-as-backdrop UI memory saving only (NOT for hiding 4K on capable hardware-decoding TVs).
     private fun isLowPowerTv(): Boolean {
-        val sig = "${Build.HARDWARE} ${Build.BOARD} ${Build.MODEL} ${Build.DEVICE} ${Build.PRODUCT} ${Build.BRAND} ${Build.MANUFACTURER}"
         val heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
-        return weakTvRegex.containsMatchIn(sig) || heapMb < 256L || Build.VERSION.SDK_INT < 29
+        return weak1080pOnlyRegex.containsMatchIn(deviceSignature()) || heapMb < 256L || Build.VERSION.SDK_INT < 29
     }
+
+    // Only block 4K on confirmed 1080p-only legacy TV chips/models; let MediaCodecList decide for all other devices.
+    private fun is4kBlockedDevice(): Boolean = weak1080pOnlyRegex.containsMatchIn(deviceSignature())
 
     private fun deviceSupportsHardwareCodec(mime: String, require4k: Boolean): Boolean = runCatching {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         list.codecInfos.any { info ->
             if (info.isEncoder) return@any false
-            if (!isHardwareCodecName(info.name)) return@any false
+            val isHw = if (Build.VERSION.SDK_INT >= 29) {
+                !info.isSoftwareOnly && isHardwareCodecName(info.name)
+            } else {
+                isHardwareCodecName(info.name)
+            }
+            if (!isHw) return@any false
             if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@any false
             if (!require4k) return@any true
-            val caps = info.getCapabilitiesForType(mime)?.videoCapabilities
-            caps?.isSizeSupported(3840, 2160) == true
+            val caps = info.getCapabilitiesForType(mime)?.videoCapabilities ?: return@any false
+            caps.isSizeSupported(3840, 2160) ||
+                (caps.supportedWidths.upper >= 3840 && caps.supportedHeights.upper >= 2160)
         }
     }.getOrDefault(false)
 
@@ -734,9 +1071,9 @@ class JCinemaProvider : MainAPI() {
                 fileRoutes[fileId] = JCRouteInfo(item.id, variant)
             }
             val sUrl = if (useDirectGoogle && fileId.isNotBlank()) {
-                "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
+                "https://content.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
             } else {
-                "$mainUrl/stream/${item.id}?variant=$variant&fullrange=1"
+                "$mainUrl/stream/${item.id}?variant=$variant&uncapped_window=1"
             }
             val sHdrs = buildMap {
                 put("Accept", "*/*")
@@ -760,28 +1097,47 @@ class JCinemaProvider : MainAPI() {
             )
         }
 
-        // Strict hardware 4K gating:
-        // Low-RAM / Android <= 9 / 1080p-max TVs (e.g. TCL 32S6500S / RTD2841) CANNOT hardware-decode 3840x2160
-        // H.264 High@L5.1 (18-35 Mbps) — emitting 4K causes extreme lag, slow/jittery frames, and stutter!
-        val lowPower = isLowPowerTv()
-        val supports4kHevc = !lowPower && deviceSupportsHardwareCodec("video/hevc", require4k = true)
-        val supports4kH264 = !lowPower && deviceSupportsHardwareCodec("video/avc", require4k = true)
+        // Hardware 4K gating: only block confirmed 1080p-only chips (TCL 32S6500S / RTD2841 / old Fire TV Sticks).
+        // For all other devices (including Android 9 / 1.5-2GB 4K TVs), trust MediaCodecList hardware decoder caps.
+        val blocked4k = is4kBlockedDevice()
+        val supports4kHevc = !blocked4k && deviceSupportsHardwareCodec("video/hevc", require4k = true)
+        val supports4kH264 = !blocked4k && deviceSupportsHardwareCodec("video/avc", require4k = true)
+        val supports4kAv1 = !blocked4k && deviceSupportsHardwareCodec("video/av01", require4k = true)
+        val supports4kVp9 = !blocked4k && deviceSupportsHardwareCodec("video/x-vnd.on2.vp9", require4k = true)
+
+        val isOrigAv1 = av1Regex.containsMatchIn(fpClean)
+        val isOrigVp9 = vp9Regex.containsMatchIn(fpClean)
+        val isOrigHevc = hevcRegex.containsMatchIn(fpClean) && !isOrigAv1 && !isOrigVp9
+        val isOrigH264 = h264Regex.containsMatchIn(fpClean) && !isOrigHevc && !isOrigAv1 && !isOrigVp9
 
         var emitted = false
 
-        // 1) For capable 4K phones / modern Android TV 10+ devices, emit hardware-supported 4K Direct Google stream
+        // 1) Emit exactly ONE best 4K stream matched to this device's hardware decoder (HEVC preferred for top-end 4K TVs).
+        // Note: optimize_media.py skips creating a duplicate 4K-HEVC MP4 when the original MKV is already HEVC,
+        // so prefer 4K HEVC Original over 4K H.264 on HEVC-capable 4K devices!
         if (supports4kHevc && has4kHevc) {
             emitDirectOrProxy("J Cinema • 4K HEVC", item.uhdHevcFileId, "4k_hevc", Qualities.P2160.value)
+            emitted = true
+        } else if (supports4kHevc && is4kSource && isOrigHevc && item.gdriveFileId.isNotBlank()) {
+            emitDirectOrProxy("J Cinema • 4K HEVC Original", item.gdriveFileId, "original", Qualities.P2160.value)
+            emitted = true
+        } else if (supports4kAv1 && is4kSource && isOrigAv1 && item.gdriveFileId.isNotBlank()) {
+            emitDirectOrProxy("J Cinema • 4K AV1 Original", item.gdriveFileId, "original", Qualities.P2160.value)
+            emitted = true
+        } else if (supports4kVp9 && is4kSource && isOrigVp9 && item.gdriveFileId.isNotBlank()) {
+            emitDirectOrProxy("J Cinema • 4K VP9 Original", item.gdriveFileId, "original", Qualities.P2160.value)
             emitted = true
         } else if (supports4kH264 && has4kH264) {
             emitDirectOrProxy("J Cinema • 4K H.264", item.uhdH264FileId, "4k_h264", Qualities.P2160.value)
             emitted = true
-        } else if (supports4kHevc && is4kSource && item.gdriveFileId.isNotBlank() && !has4kH264) {
+        } else if (!blocked4k && is4kSource && item.gdriveFileId.isNotBlank() &&
+            ((supports4kHevc && !isOrigAv1 && !isOrigVp9) || (supports4kH264 && isOrigH264))
+        ) {
             emitDirectOrProxy("J Cinema • 4K Original", item.gdriveFileId, "original", Qualities.P2160.value)
             emitted = true
         }
 
-        // 2) Always emit smooth, hardware-decoded 1080p H.264 High@L4.1 FastStart MP4 (Direct Google — NO Edge clones!)
+        // 2) Always emit smooth, hardware-decoded 1080p H.264 High@L4.1 FastStart MP4 (or Original fallback)
         if (hasOpt) {
             emitDirectOrProxy("J Cinema • Full HD", item.optFileId, "opt", Qualities.P1080.value)
             emitted = true
@@ -790,7 +1146,7 @@ class JCinemaProvider : MainAPI() {
                 "J Cinema • Original",
                 item.gdriveFileId,
                 "original",
-                if (!lowPower && is4kSource) Qualities.P2160.value else Qualities.P1080.value
+                if (!blocked4k && is4kSource) Qualities.P2160.value else Qualities.P1080.value
             )
             emitted = true
         }

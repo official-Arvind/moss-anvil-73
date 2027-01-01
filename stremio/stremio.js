@@ -152,12 +152,24 @@ function safeDecode(s) {
   }
 }
 
+function proxyNsfwArt(raw) {
+  const u = String(raw || "").trim();
+  if (!u) return "";
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === "https:" && /(?:^|\.)eporner\.com$/i.test(parsed.hostname)) {
+      return `https://hub.rojgardirect.com/api/img-proxy?u=${encodeURIComponent(u)}`;
+    }
+  } catch {}
+  return u;
+}
+
 function norm(r) {
-  const isOpt = Number(r.optimized || 0) === 1;
+  const isOpt = Number(r.optimized || 0) === 1 && Boolean(r.stream_file_id) && r.stream_file_id !== r.raw_file_id;
   return {
     ...r,
-    poster: r.poster_url || "",
-    backdrop: r.backdrop_url || "",
+    poster: proxyNsfwArt(r.poster_url || ""),
+    backdrop: proxyNsfwArt(r.backdrop_url || ""),
     opt_file_id: isOpt ? (r.stream_file_id || "") : "",
     gdrive_file_id: r.raw_file_id || r.stream_file_id || "",
     opt_size: isOpt ? Number(r.stream_size || 0) : 0,

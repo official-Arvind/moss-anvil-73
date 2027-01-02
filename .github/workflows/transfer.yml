@@ -33,6 +33,10 @@ on:
         default: "100"
         type: string
 
+concurrency:
+  group: jcinema-drive-transfer
+  cancel-in-progress: false
+
 jobs:
   discover:
     name: Discover Queued Transfer URLs
@@ -74,7 +78,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 20
+      max-parallel: 5
       matrix:
         item: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:

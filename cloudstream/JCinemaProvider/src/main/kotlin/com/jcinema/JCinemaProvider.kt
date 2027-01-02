@@ -93,7 +93,27 @@ class JCinemaProvider : MainAPI() {
             RegexOption.IGNORE_CASE
         )
         private val fourKHubRegex = Regex("""4khdhub""", RegexOption.IGNORE_CASE)
-        private val uhdRegex = Regex("""(?<![a-zA-Z0-9])(2160p|4k|uhd)(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
+        private val explicit4kRegex = Regex("""(?<![a-zA-Z0-9])(2160p?|4k)(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
+        private val uhdWordRegex = Regex("""(?<![a-zA-Z0-9])uhd(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
+        private val p1080Regex = Regex("""1080p""", RegexOption.IGNORE_CASE)
+        private val p720Regex = Regex("""720p""", RegexOption.IGNORE_CASE)
+        private val p480Regex = Regex("""480p""", RegexOption.IGNORE_CASE)
+        private val p360Regex = Regex("""360p""", RegexOption.IGNORE_CASE)
+
+        private fun detectActualQuality(fpClean: String, has4kAsset: Boolean = false): Pair<String, Int> {
+            return when {
+                has4kAsset || explicit4kRegex.containsMatchIn(fpClean) -> "4K" to Qualities.P2160.value
+                p1080Regex.containsMatchIn(fpClean) -> "1080p" to Qualities.P1080.value
+                uhdWordRegex.containsMatchIn(fpClean) -> "4K" to Qualities.P2160.value
+                p720Regex.containsMatchIn(fpClean) -> "720p" to Qualities.P720.value
+                p480Regex.containsMatchIn(fpClean) -> "480p" to Qualities.P480.value
+                p360Regex.containsMatchIn(fpClean) -> "360p" to Qualities.P360.value
+                else -> "Original" to Qualities.Unknown.value
+            }
+        }
+
+        private fun is4kSourceFile(fpClean: String, has4kAsset: Boolean): Boolean =
+            detectActualQuality(fpClean, has4kAsset).second == Qualities.P2160.value
         private val av1Regex = Regex("""(?<![a-zA-Z0-9])av1(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
         private val vp9Regex = Regex("""(?<![a-zA-Z0-9])vp9(?![a-zA-Z0-9])""", RegexOption.IGNORE_CASE)
         private val hevcRegex = Regex("""(?:hevc|h\.?265|x265)""", RegexOption.IGNORE_CASE)
@@ -867,7 +887,7 @@ class JCinemaProvider : MainAPI() {
 
         val uhdMovies = movies.filter { m ->
             val fpClean = m.filePath.replace(fourKHubRegex, "")
-            uhdRegex.containsMatchIn(fpClean) || m.uhdH264FileId.isNotBlank() || m.uhdHevcFileId.isNotBlank()
+            is4kSourceFile(fpClean, m.uhdH264FileId.isNotBlank() || m.uhdHevcFileId.isNotBlank())
         }
         if (uhdMovies.isNotEmpty()) {
             lists.add(HomePageList("4K Ultra HD (${uhdMovies.size})", uhdMovies.take(perRowLimit).map { toMovieCard(it) }))
@@ -1049,8 +1069,11 @@ class JCinemaProvider : MainAPI() {
         val fpClean = item.filePath.replace(fourKHubRegex, "")
         val has4kHevc = item.uhdHevcFileId.isNotBlank()
         val has4kH264 = item.uhdH264FileId.isNotBlank()
-        val is4kSource = uhdRegex.containsMatchIn(fpClean) || has4kHevc || has4kH264
-        val hasOpt = item.optFileId.isNotBlank()
+        val is4kSource = is4kSourceFile(fpClean, has4kHevc || has4kH264)
+        val hasOpt = item.optFileId.isNotBlank() &&
+            item.optFileId != item.gdriveFileId &&
+            item.optFileId != item.uhdH264FileId &&
+            item.optFileId != item.uhdHevcFileId
 
         // Pre-warm direct Google readonly token (interceptor also refreshes synchronously on-demand & on 401/403!)
         val roAuth = fetchReadonlyTokenSync(item.id, forceRefresh = false)
@@ -1130,17 +1153,26 @@ class JCinemaProvider : MainAPI() {
             emitted = true
         }
 
-        // 2) Always emit smooth, hardware-decoded 1080p H.264 High@L4.1 FastStart MP4 (or Original fallback)
+        // 2) Only emit 1080p FastStart MP4 when a real optimized 1080p file exists.
+        // Never label an unoptimized 4K, 720p, 480p, or unknown file as fake 1080p!
         if (hasOpt) {
-            emitDirectOrProxy("J Cinema • Full HD", item.optFileId, "opt", Qualities.P1080.value)
+            emitDirectOrProxy("J Cinema • 1080p MP4", item.optFileId, "opt", Qualities.P1080.value)
             emitted = true
         } else if (item.gdriveFileId.isNotBlank() && !emitted) {
-            emitDirectOrProxy(
-                "J Cinema • Original",
-                item.gdriveFileId,
-                "original",
-                if (!blocked4k && is4kSource) Qualities.P2160.value else Qualities.P1080.value
-            )
+            val (actualLabel, actualQuality) = detectActualQuality(fpClean, has4kHevc || has4kH264)
+            val codecTag = when {
+                isOrigHevc -> " HEVC"
+                isOrigAv1 -> " AV1"
+                isOrigVp9 -> " VP9"
+                isOrigH264 -> " H.264"
+                else -> ""
+            }
+            val displayLabel = if (actualLabel == "Original") {
+                "J Cinema • Original$codecTag"
+            } else {
+                "J Cinema • $actualLabel$codecTag Original"
+            }
+            emitDirectOrProxy(displayLabel, item.gdriveFileId, "original", actualQuality)
             emitted = true
         }
 

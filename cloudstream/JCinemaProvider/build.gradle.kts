@@ -1,4 +1,4 @@
-version = 27
+version = 28
 
 cloudstream {
     description = "Movies, TV Series, Marvel, DC, South Indian & Anime in 4K/Full HD. Legal & DMCA: hub.rojgardirect.com/dmca · dmca@rojgardirect.com"

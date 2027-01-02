@@ -67,9 +67,19 @@ function itemAllTags(genresRaw, title = "", filePath = "") {
   return base;
 }
 
+function detectResolutionLabel(filePath = "") {
+  const clean = String(filePath || "").replace(/4khdhub/gi, "");
+  if (/(?<![a-z0-9])(2160p?|4k)(?![a-z0-9])/i.test(clean)) return "4K UHD";
+  if (/1080p/i.test(clean)) return "1080p";
+  if (/(?<![a-z0-9])uhd(?![a-z0-9])/i.test(clean)) return "4K UHD";
+  if (/720p/i.test(clean)) return "720p";
+  if (/480p/i.test(clean)) return "480p";
+  if (/360p/i.test(clean)) return "360p";
+  return "Original";
+}
+
 function isUhdItem(item) {
-  const fp = String(item?.file_path || "").replace(/4khdhub/gi, "");
-  return /\b(2160p|4k|uhd)\b/i.test(fp) || !!item?.uhd_h264_file_id || !!item?.uhd_hevc_file_id;
+  return detectResolutionLabel(item?.file_path || "") === "4K UHD" || !!item?.uhd_h264_file_id || !!item?.uhd_hevc_file_id;
 }
 
 function sJson(obj, status = 200) {
@@ -100,9 +110,8 @@ function parseGenres(g) {
 function parseQualityBadges(filePath = "") {
   const p = String(filePath || "");
   const badges = [];
-  if (/2160p|4k|uhd/i.test(p)) badges.push("4K UHD");
-  else if (/1080p/i.test(p)) badges.push("1080p");
-  else if (/720p/i.test(p)) badges.push("720p");
+  const resLbl = detectResolutionLabel(p);
+  if (resLbl !== "Original") badges.push(resLbl);
 
   if (/\b(dv|dovi|dolby\.?vision)\b/i.test(p)) badges.push("DV");
   if (/hdr10\+/i.test(p)) badges.push("HDR10+");
@@ -165,7 +174,7 @@ function proxyNsfwArt(raw) {
 }
 
 function norm(r) {
-  const isOpt = Number(r.optimized || 0) === 1 && Boolean(r.stream_file_id) && r.stream_file_id !== r.raw_file_id;
+  const isOpt = Number(r.optimized || 0) === 1 && Boolean(r.stream_file_id) && r.stream_file_id !== r.raw_file_id && r.stream_file_id !== r.uhd_h264_file_id && r.stream_file_id !== r.uhd_hevc_file_id;
   return {
     ...r,
     poster: proxyNsfwArt(r.poster_url || ""),
@@ -258,7 +267,7 @@ export async function handleStremio(request, env, url, subPath, token) {
     }
     return sJson({
       id: "com.rojgardirect.jcinema",
-      version: "6.4.0",
+      version: "6.4.1",
       name: "J Cinema",
       description: "4K UHD & 1080p Cloud Cinema — Marvel, DC, Star Wars, South Cinema, Anime, Hollywood, Bollywood & Series. Legal/DMCA: hub.rojgardirect.com/dmca · dmca@rojgardirect.com",
       logo: `${origin}/logo.svg`,
@@ -583,11 +592,12 @@ export async function handleStremio(request, env, url, subPath, token) {
     const fpClean = String(matched.file_path || "").replace(/4khdhub/gi, "");
     const badges = parseQualityBadges(fpClean);
     const badgeLine = badges.length ? badges.join(" • ") : "Original";
-    const topQuality = badges[0] || "HD";
+    const actualRes = detectResolutionLabel(fpClean);
+    const topQuality = actualRes;
 
     const has4kHevc = !!(matched.uhd_hevc_file_id);
     const has4kH264 = !!(matched.uhd_h264_file_id);
-    const is4kSource = /\b(2160p|4k|uhd)\b/i.test(fpClean) || has4kHevc || has4kH264;
+    const is4kSource = actualRes === "4K UHD" || has4kHevc || has4kH264;
     const isAv1Source = /(?:\.|\s|-|_)av1(?:\.|\s|-|_|$)/i.test(fpClean);
     const ua = request.headers.get("User-Agent") || "";
     const olderTv = /Android\s+[5-9]\b|RTD2841|TCL.*32S|AFTM|AFTT|Tizen\s+[2-4]|Web0S\/[1-3]/i.test(ua);
@@ -626,8 +636,12 @@ export async function handleStremio(request, env, url, subPath, token) {
     } else if (is4kSource && matched.gdrive_file_id) {
       const ext = filename.split(".").pop()?.toUpperCase() || "MKV";
       const rawBytes = Number(matched.size_bytes || 0);
+      const rawCodec = /hevc|h\.?265|x265/i.test(fpClean) ? "HEVC "
+        : (/(?:^|[.\s_-])av1(?:[.\s_-]|$)/i.test(fpClean) ? "AV1 "
+        : (/(?:^|[.\s_-])vp9(?:[.\s_-]|$)/i.test(fpClean) ? "VP9 "
+        : (/h\.?264|x264|(?:^|[.\s_-])avc(?:[.\s_-]|$)/i.test(fpClean) ? "H.264 " : "")));
       stream4kPrimary = {
-        name: "J Cinema\n4K Original",
+        name: `J Cinema\n4K ${rawCodec}Original`,
         description: `${matched.title}\n${badgeLine} (${ext}) • ${fmtSize(rawBytes)}${subTag}`,
         url: `${origin}/stream/${encodeURIComponent(matched.id)}${addParam("variant=original&fullrange=1")}`,
         subtitles: stremioSubs,
